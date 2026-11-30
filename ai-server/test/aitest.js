@@ -73,3 +73,5 @@ const signal =  abortCtrl.signal;
 };
 
 streamChat('北京今天天气怎么样？');
+
+

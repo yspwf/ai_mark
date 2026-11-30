@@ -7,6 +7,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // import electron from 'vite-plugin-electron';
 // import renderer from 'vite-plugin-electron-renderer';
 import { rmSync, existsSync } from 'node:fs';
+import removeConsole from 'vite-plugin-remove-console';
+import viteCompression from 'vite-plugin-compression';
 
 if(existsSync('./dist-electron')) rmSync('./dist-electron', {recursive: true, force: true});
 if(existsSync('./dist')) rmSync('./dist', {recursive: true, force: true});
@@ -17,6 +19,14 @@ export default defineConfig(({mode}) => {
     return {
         plugins: [
             react(),
+            removeConsole(),
+            viteCompression({
+                threshold: 1024 * 20,
+                // algorithm: 'gzip',
+                // ext: '.gz'
+                algorithm: 'brotliCompress',
+                ext: '.br'
+            })
             // electron([
             //     { //主进程配置
             //         entry: 'electron/index.ts',
@@ -83,10 +93,12 @@ export default defineConfig(({mode}) => {
                 },
             },
             rolldownOptions: {
+                experimentalLogSideEffects: true,
                 input: {
                     index: path.resolve(__dirname, './index.html')
                 },
                 output: {
+                    experimentalMinChunkSize: 20 * 1024,
                     manualChunks(id) {
                         // 将 React 相关库打包成单独的 chunk 中
                         const moduleId = id.replace(/\\\\/g, '/');

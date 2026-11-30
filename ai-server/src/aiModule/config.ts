@@ -1,5 +1,4 @@
 // 类型定义
-
 import type { CompletionUsage } from "openai/resources";
 
 export type ChatStreamChunk = {
