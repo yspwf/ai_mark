@@ -1,5 +1,4 @@
 import OpenAI from 'openai';
-import 'dotenv/config';
 
 // ==================== 基础类型 ====================
 type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
@@ -150,7 +149,7 @@ class EnterpriseAgent {
 
   constructor(options: AgentOptions = {}) {
     const {
-      apiKey = [REDACTED].OPENAI_API_KEY,
+      apiKey = '',
       model = 'gpt-4o',
       tools = [],
       functions = {},

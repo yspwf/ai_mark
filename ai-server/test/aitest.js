@@ -33,10 +33,10 @@ const abortCtrl = new AbortController();
 const signal =  abortCtrl.signal;
 //  signal: AbortSignal.timeout(120000), // 兜底总超时
 
-  const resp = await fetch(`http://localhost:3003/aistream`, {
+  const resp = await fetch(`http://localhost:3003/ai/stream/ndjson`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json'},
-    body: JSON.stringify({ message }),
+    body: JSON.stringify({ task: message }),
     signal, // 支持用户主动停止
     onError: (err) => console.error(err),
   });
@@ -64,14 +64,15 @@ const signal =  abortCtrl.signal;
       switch (event.type) {
             case 'content': console.log(event.content); break;
             // case 'human_mode': onHumanMode(event.message); break;
-            case 'error':      onError(event); break;   // 有 code / retryable
+            // case 'error':      onError(event); break;   // 有 code / retryable
+            case 'error': console.error(event.message); break;
             // case 'done':       onDone(event.usage); break;
-            case 'done': console.log('结束'); break;
+            case 'done': console.log('结束');  console.log(event.content); console.log(event.rounds); console.log(event.durationMs);  break;
         }
     }
   }
 };
 
-streamChat('北京今天天气怎么样？');
+streamChat('北京今天天气怎么样？').catch(console.error);
 
 

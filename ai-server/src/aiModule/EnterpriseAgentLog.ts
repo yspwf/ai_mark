@@ -139,7 +139,7 @@ class EnterpriseAgent {
 
   constructor(options: AgentOptions = {}) {
     const {
-      apiKey = [REDACTED]_API_KEY,
+      apiKey = '',
       model = 'gpt-4o',
       tools = [],
       functions = {},
