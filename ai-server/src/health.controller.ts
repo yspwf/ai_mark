@@ -2,19 +2,20 @@
 import { Controller, Get } from '@nestjs/common';
 import {
   HealthCheckService,
-//   HttpHealthIndicator,
 //   TypeOrmHealthIndicator,
+//   FetchHealthIndicator,
   HealthCheck,
   DiskHealthIndicator,
   MemoryHealthIndicator,
   TypeOrmHealthIndicator,
+  FetchHealthIndicator,
 } from '@nestjs/terminus';
  
 @Controller('health')
 export class HealthController {
   constructor(
     private health: HealthCheckService,
-    // private http: HttpHealthIndicator,
+    private http: FetchHealthIndicator,
     // private db: TypeOrmHealthIndicator,
     private disk: DiskHealthIndicator,
     private memory: MemoryHealthIndicator,
@@ -35,7 +36,7 @@ export class HealthController {
   @HealthCheck()
   readiness() {
     return this.health.check([
-    //   () => this.db.pingCheck('database'),
+    //   () => this.db.pingCheck('database', { timeout: 5000 }),
     //   () =>
     //     this.http.pingCheck('redis', 'http://redis:6379', { timeout: 1000 }),
       () =>
@@ -48,13 +49,13 @@ export class HealthController {
   @HealthCheck()
   deepCheck() {
     return this.health.check([
-    //   () => this.db.pingCheck('database'),
+    //   () => this.db.pingCheck('database', { timeout: 5000 }),
       () => this.memory.checkHeap('memory_heap', 200 * 1024 * 1024),
       () => this.memory.checkRSS('memory_rss', 300 * 1024 * 1024),
       () =>
         this.disk.checkStorage('disk', { path: '/', thresholdPercent: 0.9 }),
-    //   () =>
-    //     this.http.pingCheck('external-api', 'https://api.example.com/health'),
+      () =>
+        this.http.pingCheck('external-api', 'https://www.baidu.com'),
     ]);
   }
 }
