@@ -21,7 +21,7 @@ export class AppController {
     @Inject('APP_LOGGER') private readonly logger: LoggerService
   ) {}
 
-  @Get()
+  @Get('/error')
   getHello(): string {
     // const app = this.configService.get<AppConfig>('app');
     // console.log('App Name:', app);

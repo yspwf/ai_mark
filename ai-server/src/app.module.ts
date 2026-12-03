@@ -1,4 +1,4 @@
-import { Module } from '@nestjs/common';
+import { Module, MiddlewareConsumer, type NestModule } from '@nestjs/common';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 // import { AiModule } from './aiModule/ai.module';
@@ -13,6 +13,7 @@ import { ConfigModule, getConfigToken } from '@nestjs/config';
 import Appload, {databaseConfig, dbConfig, type DBConfig, jwtConfig, redisConfig} from './config/configuration';
 import { TypeOrmModule  } from '@nestjs/typeorm';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
+import { RequestLoggerMiddleware } from './middleware/request-logger.middleware';
 
 let dbCfg: DBConfig;
 @Module({
@@ -81,4 +82,8 @@ let dbCfg: DBConfig;
     // }
   ],
 })
-export class AppModule {}
+export class AppModule implements NestModule{
+  configure(consumer: MiddlewareConsumer):void {
+    consumer.apply(RequestLoggerMiddleware).forRoutes('*');
+  }
+}

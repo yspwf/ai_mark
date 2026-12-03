@@ -37,6 +37,7 @@ export interface RunAgentOptions {
     maxDurationMs?: number;          // 整轮对话时长上限
     maxRepeatRounds?: number;        // 连续"相同工具调用"轮数上限
     model?: string;                   // 模型名称
+    maxRounds?: number;             // 最大模型请求轮数
 }
 
 
@@ -47,4 +48,5 @@ export type AgentErrorCode =
   | 'REPEAT_LOOP'
   | 'TRUNCATED'
   | 'UPSTREAM_ERROR'
-  | 'INTERNAL_ERROR';
+  | 'INTERNAL_ERROR'
+  | 'ROUND_LIMIT';

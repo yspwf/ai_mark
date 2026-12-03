@@ -9,6 +9,39 @@ const SYSTEM_PROMPT = '你是一个可以调用工具完成任务的智能助手
 
 type Msg = OpenAI.Chat.Completions.ChatCompletionMessageParam;
 
+
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalize);
+  }
+
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, item]) => [key, canonicalize(item)]),
+    );
+  }
+
+  return value;
+}
+
+function getCallsSignature(
+  calls: Array<{ name: string; args: string }>,
+): string {
+  const normalized = calls.map(({ name, args }) => {
+    try {
+      return { name, args: canonicalize(JSON.parse(args)) };
+    } catch {
+      // 非法 JSON 保留原文，让执行器返回错误供模型修正
+      return { name, args };
+    }
+  });
+
+  return JSON.stringify(normalized);
+}
+
+
 @Injectable()
 export class AiService implements OnModuleInit {
 
@@ -35,13 +68,16 @@ export class AiService implements OnModuleInit {
 
         const startTime = performance.now();
         const {
-            signal = ctrl.signal,
             maxTokens = 4096,
             maxTotalTokens = 200_000,
             maxDurationMs = 5 * 60_000,
             maxRepeatRounds = 2,
             model = 'zai-org/GLM-5.3-Flash',
+            maxRounds = 10
         } = options;
+
+        const timeoutSignal = AbortSignal.timeout(maxDurationMs);
+        const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
 
         const messages: Msg[] = [
             { role: 'system', content: SYSTEM_PROMPT },
@@ -49,9 +85,33 @@ export class AiService implements OnModuleInit {
         ];
 
 
+        // let round = 0;
+        // let repeatCount = 0;
+        // let previousSignature: string | undefined;
+        // const aborted = ():AgentEvent => ({ type: 'error', code: 'ABORTED' as const, message: '请求取消', retryable: false });
+
         let round = 0;
         let repeatCount = 0;
-        const aborted = ():AgentEvent => ({ type: 'error', code: 'ABORTED' as const, message: '请求取消', retryable: false });
+        let previousSignature: string | undefined;
+        let totalTokens = 0;
+
+        const aborted = (): AgentEvent => {
+            if (options.signal?.aborted) {
+                return {
+                    type: 'error',
+                    code: 'ABORTED',
+                    message: '请求已取消',
+                    retryable: false,
+                };
+            }
+
+            return {
+                type: 'error',
+                code: 'TIME_LIMIT',
+                message: '超过任务时长上限',
+                retryable: false,
+            };
+        };
 
         try {
             while (true) {
@@ -61,10 +121,22 @@ export class AiService implements OnModuleInit {
                     return yield { type: 'error', code: 'TIME_LIMIT', message: '超过时长上限', retryable: false };
                 }
 
-                round++;
-                if(round > maxRepeatRounds) {
-                    return yield { type: 'error', code: 'REPEAT_LOOP', message: '超过连续重复轮数上限', retryable: false };
+                // 每轮开始
+                if (round >= maxRounds) {
+                    yield {
+                        type: "error",
+                        code: "ROUND_LIMIT",
+                        message: "超过最大任务轮数",
+                        retryable: false,
+                    };
+                    return;
                 }
+
+                round++;
+                // if(round > maxRepeatRounds) {
+                //     return yield { type: 'error', code: 'REPEAT_LOOP', message: '连续重复调用相同工具，任务已停止', retryable: false };
+                // }
+
                 yield { type: 'start', round };
 
                 let stream: AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk> | null = null;
@@ -94,6 +166,8 @@ export class AiService implements OnModuleInit {
                 // ── 流式消费 + 聚合 tool_calls 碎片 ──
                 let roundContent = '';
                 let finishReason: string | null = null;
+                let roundTokens: number | undefined;
+
                 // const callMap = new Map<number, { id: number; name: string; args: string }>();
                 const callMap = new Map<number, {id: string, name: string, args: string}>();
 
@@ -101,6 +175,10 @@ export class AiService implements OnModuleInit {
                 try {
                     for await (const chunk of stream) {
                         if (signal.aborted) return yield aborted();
+
+                        if (chunk.usage) {
+                            roundTokens = chunk.usage.total_tokens;
+                        }
 
                         const choice = chunk.choices[0];
                         if(!choice) continue;
@@ -136,39 +214,120 @@ export class AiService implements OnModuleInit {
                 }
 
 
-                if (finishReason === 'length')  return yield { type: 'error', code: 'TOKEN_BUDGET', message: '超过 token 上限', retryable: false };
-                if (finishReason === 'stop' || finishReason === 'null' || finishReason !== 'tool_calls') return yield { type: 'done', content: roundContent, rounds: round, durationMs: performance.now() - startTime };
-            
-                if(callMap.size === 0) return;
+                if (roundTokens === undefined) {
+                    return yield {
+                        type: 'error',
+                        code: 'TOKEN_BUDGET',
+                        message: '服务未返回 token 用量，无法核实累计预算',
+                        retryable: false,
+                    };
+                }
+                totalTokens += roundTokens;
+
+                if (totalTokens >= maxTotalTokens) {
+                    return yield {
+                        type: 'error',
+                        code: 'TOKEN_BUDGET',
+                        message: '超过累计 token 上限',
+                        retryable: false,
+                    };
+                }
+
+                // if (finishReason === 'length')  return yield { type: 'error', code: 'TOKEN_BUDGET', message: '超过 token 上限', retryable: false };
+                // if (finishReason === 'stop' || finishReason === 'null' || finishReason !== 'tool_calls') return yield { type: 'done', content: roundContent, rounds: round, durationMs: performance.now() - startTime };
+                // if(callMap.size === 0) return;
+
+                if (finishReason === 'length') {
+                    return yield {
+                        type: 'error',
+                        code: 'TRUNCATED',
+                        message: '模型输出因长度限制被截断',
+                        retryable: false,
+                    };
+                }
+
+                if (finishReason === 'stop') {
+                    if (callMap.size > 0) {
+                        return yield {
+                        type: 'error',
+                        code: 'UPSTREAM_ERROR',
+                        message: '模型返回了工具调用，但结束状态为 stop',
+                        retryable: false,
+                        };
+                    }
+
+                    return yield {
+                        type: 'done',
+                        content: roundContent,
+                        rounds: round,
+                        durationMs: performance.now() - startTime,
+                    };
+                }
+
+                if (finishReason !== 'tool_calls' || callMap.size === 0) {
+                    return yield {
+                        type: 'error',
+                        code: 'UPSTREAM_ERROR',
+                        message: `异常的流结束状态: ${String(finishReason)}`,
+                        retryable: false,
+                    };
+                }
 
                  // ── 聚合结果，按 index 排序 ──
                 const calls = [...callMap.entries()]
                     .sort(([a], [b]) => a - b)
                     .map(([, v]) => v);
 
-                // 所有调用参数必须是合法 JSON
-                const parsedInputs: unknown[] = [];
-                for (const c of calls) {
-                    try {
-                        parsedInputs.push(c.args ? JSON.parse(c.args) : {});
-                    } catch {
+                const ids = new Set<string>();
+
+                for (const call of calls) {
+                    if (!call.id || !call.name || ids.has(call.id)) {
                         return yield {
-                            type: 'error',
-                            code: 'INTERNAL_ERROR',
-                            message: `工具 ${c.name} 参数不是合法 JSON: ${c.args.slice(0, 200)}`,
-                            retryable: false,
+                        type: 'error',
+                        code: 'UPSTREAM_ERROR',
+                        message: '模型返回的工具调用缺少 id、名称，或 id 重复',
+                        retryable: false,
                         };
                     }
+
+                    ids.add(call.id);
                 }
+
+                const signature = getCallsSignature(calls);
+                repeatCount = signature === previousSignature ? repeatCount + 1 : 1;
+                previousSignature = signature;
+
+                if (repeatCount > maxRepeatRounds) {
+                    return yield {
+                        type: 'error',
+                        code: 'REPEAT_LOOP',
+                        message: '连续重复调用相同工具，任务已停止',
+                        retryable: false,
+                    };
+                }
+
+                // 所有调用参数必须是合法 JSON
+                // const parsedInputs: unknown[] = [];
+                // for (const c of calls) {
+                //     try {
+                //         parsedInputs.push(c.args ? JSON.parse(c.args) : {});
+                //     } catch {
+                //         return yield {
+                //             type: 'error',
+                //             code: 'INTERNAL_ERROR',
+                //             message: `工具 ${c.name} 参数不是合法 JSON: ${c.args.slice(0, 200)}`,
+                //             retryable: false,
+                //         };
+                //     }
+                // }
 
                 messages.push({
                     role: 'assistant',
-                    content: roundContent,
-                    tool_calls: calls.map((v) => ({
-                        id: v.id,
+                    content: roundContent || null,
+                    tool_calls: calls.map((call) => ({
+                        id: call.id,
                         type: 'function',
-                        name: v.name,
-                        function: { name: v.name, arguments: v.args}
+                        function: { name: call.name, arguments: call.args}
                     }))
                 })
 
@@ -180,7 +339,12 @@ export class AiService implements OnModuleInit {
                     // let result: string;
                     let result:{ ok: boolean; content: string };
                     try {
-                        result = await executeTool(call.name, call.args);
+                        // result = await executeTool(call.name, call.args);
+                        result = await executeTool(call.name, call.args, {
+                            signal,
+                            timeoutMs: 3_000,
+                        });
+                        if (signal.aborted) return yield aborted();
                     } catch (err: any) {
                         // result = `工具执行失败: ${err instanceof Error ? err.message : String(err)}`;
                          result = {

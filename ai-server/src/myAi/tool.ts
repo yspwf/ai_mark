@@ -134,28 +134,82 @@ function safeResolve(relPath: string): string {
 
 // ============ 工具实现 ============
 
-async function readFile(relPath: string, start?: number, end?: number): Promise<string> {
+// async function readFile(relPath: string, start?: number, end?: number): Promise<string> {
+//   const abs = safeResolve(relPath);
+//   const stat = await fs.stat(abs);
+//   if (stat.size > 2 * 1024 * 1024) {
+//     throw new Error('文件超过 2MB，请指定行范围');
+//   }
+//   const raw = await fs.readFile(abs, 'utf8');
+//   if (start == null && end == null) return raw;
+
+//   const lines = raw.split('\n');
+//   const s = Math.max(1, start ?? 1);
+//   const e = Math.min(lines.length, end ?? lines.length);
+//   return lines
+//     .slice(s - 1, e)
+//     .map((l, i) => `${s + i}\t${l}`)
+//     .join('\n');
+// }
+
+async function readFile(
+  relPath: string,
+  start?: number,
+  end?: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  signal?.throwIfAborted();
+
   const abs = safeResolve(relPath);
   const stat = await fs.stat(abs);
+
+  signal?.throwIfAborted();
+
   if (stat.size > 2 * 1024 * 1024) {
-    throw new Error('文件超过 2MB，请指定行范围');
+    throw new Error('文件超过 2MB');
   }
-  const raw = await fs.readFile(abs, 'utf8');
+
+  const raw = await fs.readFile(abs, {
+    encoding: 'utf8',
+    signal,
+  });
+
   if (start == null && end == null) return raw;
 
   const lines = raw.split('\n');
   const s = Math.max(1, start ?? 1);
   const e = Math.min(lines.length, end ?? lines.length);
+
   return lines
     .slice(s - 1, e)
-    .map((l, i) => `${s + i}\t${l}`)
+    .map((line, index) => `${s + index}\t${line}`)
     .join('\n');
 }
 
-async function writeFile(relPath: string, content: string): Promise<string> {
+// async function writeFile(relPath: string, content: string): Promise<string> {
+//   const abs = safeResolve(relPath);
+//   await fs.mkdir(path.dirname(abs), { recursive: true });
+//   await fs.writeFile(abs, content, 'utf8');
+//   return `已写入 ${relPath}，共 ${content.length} 字符`;
+// }
+
+async function writeFile(
+  relPath: string,
+  content: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  signal?.throwIfAborted();
+
   const abs = safeResolve(relPath);
   await fs.mkdir(path.dirname(abs), { recursive: true });
-  await fs.writeFile(abs, content, 'utf8');
+
+  signal?.throwIfAborted();
+
+  await fs.writeFile(abs, content, {
+    encoding: 'utf8',
+    signal,
+  });
+
   return `已写入 ${relPath}，共 ${content.length} 字符`;
 }
 
@@ -259,7 +313,8 @@ export interface ToolDef<S extends z.ZodTypeAny = z.ZodTypeAny> {
   name: string;
   description: string;
   schema: S;
-  handler: (args: z.infer<S>) => Promise<string>;
+  // handler: (args: z.infer<S>) => Promise<string>;
+  handler: (args: z.infer<S>, context: { signal: AbortSignal }) => Promise<string>;
 }
 
 /** 保留 schema → handler 参数类型推断的 identity helper */
@@ -280,17 +335,31 @@ export const toolDefs = [
     schema: getOrderArgs,
     handler: async ({ orderId }) => getOrder(orderId),
   }),
+  // defineTool({
+  //   name: 'read_file',
+  //   description: '读取工作目录内的文本文件。大文件请指定行范围。',
+  //   schema: readFileArgs,
+  //   handler: async ({ path: p, start, end }) => readFile(p, start, end),
+  // }),
+  // defineTool({
+  //   name: 'write_file',
+  //   description: '把内容写入工作目录内的文件（覆盖原文件）。',
+  //   schema: writeFileArgs,
+  //   handler: async ({ path: p, content }) => writeFile(p, content),
+  // }),
   defineTool({
     name: 'read_file',
-    description: '读取工作目录内的文本文件。大文件请指定行范围。',
+    description: '读取工作目录内的文本文件。',
     schema: readFileArgs,
-    handler: async ({ path: p, start, end }) => readFile(p, start, end),
+    handler: async ({ path: p, start, end }, { signal }) =>
+      readFile(p, start, end, signal),
   }),
   defineTool({
     name: 'write_file',
     description: '把内容写入工作目录内的文件（覆盖原文件）。',
     schema: writeFileArgs,
-    handler: async ({ path: p, content }) => writeFile(p, content),
+    handler: async ({ path: p, content }, { signal }) =>
+      writeFile(p, content, signal),
   }),
   defineTool({
     name: 'run_command',
