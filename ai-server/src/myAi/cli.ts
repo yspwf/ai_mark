@@ -1,5 +1,5 @@
 import readline from "readline";
-import { DEMO_ORDERS, runAgent } from "./pickIntent";
+import { DEMO_ORDERS, runAgent } from "./strongPickIntent";
 
 async function main() {
   

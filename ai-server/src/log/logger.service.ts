@@ -1,5 +1,6 @@
 import { LoggerService } from '@nestjs/common';
 import * as winston from 'winston';
+import 'winston-daily-rotate-file';
 export class WinstonLoggerService implements LoggerService {
     private readonly logger: winston.Logger = winston.createLogger({
         level: 'info',
@@ -15,6 +16,19 @@ export class WinstonLoggerService implements LoggerService {
             winston.format.json()
         ),
         transports: [
+            new winston.transports.DailyRotateFile({
+                filename: 'logs/application-%DATE%.log',
+                datePattern: 'YYYY-MM-DD',
+                zippedArchive: true,
+                maxSize: '20m',
+                maxFiles: '14d',
+                // level: 'info',
+                level: 'warn',
+                format: winston.format.combine(
+                    winston.format.timestamp(),
+                    winston.format.json(),
+                )
+            }),
             new winston.transports.Console({
                 format: winston.format.combine(
                     winston.format.colorize(),
@@ -27,8 +41,8 @@ export class WinstonLoggerService implements LoggerService {
                     ),
                 )
             }),
-            new winston.transports.File({ filename: 'logs/error.log', level: 'error', maxsize: 5 * 1024 * 1024, maxFiles: 5 }), // 5MB per file, keep last 5 files
-            new winston.transports.File({ filename: 'logs/combined.log', maxsize: 5 * 1024 * 1024, maxFiles: 5 }), // 5MB per file, keep last 5 files
+            // new winston.transports.File({ filename: 'logs/error.log', level: 'error', maxsize: 5 * 1024 * 1024, maxFiles: 5 }), // 5MB per file, keep last 5 files
+            // new winston.transports.File({ filename: 'logs/combined.log', maxsize: 5 * 1024 * 1024, maxFiles: 5 }), // 5MB per file, keep last 5 files
         ]
     });
 

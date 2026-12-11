@@ -35,22 +35,22 @@ export class AppController {
 
     this.logger.log('Doing something...');
     // 其它逻辑
-    try {
-      // 尝试可能引发错误的操作
-      this.logger.warn('Warning something...');
-      throw new Error('Error eccounter on Warning something');
-    } catch (error:unknown) {
-      // console.log("error===============", error)
-      error instanceof Error ? this.logger.error("An error occurred:", error) : this.logger.error(`An error occurred: ${String(error)}`);
-      // // console.log("error===============", stack)
-      // // this.logger.error('An error occurred', stack);
-      // this.logger.error('An error occurred:', error);
-      //  if (error instanceof Error) {
-      //   this.logger.error("An error occurred:", error);
-      // } else {
-      //   this.logger.error(`An error occurred: ${String(error)}`);
-      // }
-    }
+    // try {
+    //   // 尝试可能引发错误的操作
+    //   this.logger.warn('Warning something...');
+    //   throw new Error('Error eccounter on Warning something');
+    // } catch (error:unknown) {
+    //   // console.log("error===============", error)
+    //   error instanceof Error ? this.logger.error("An error occurred:", error) : this.logger.error(`An error occurred: ${String(error)}`);
+    //   // // console.log("error===============", stack)
+    //   // // this.logger.error('An error occurred', stack);
+    //   // this.logger.error('An error occurred:', error);
+    //   //  if (error instanceof Error) {
+    //   //   this.logger.error("An error occurred:", error);
+    //   // } else {
+    //   //   this.logger.error(`An error occurred: ${String(error)}`);
+    //   // }
+    // }
     return this.appService.getHello();
   }
 

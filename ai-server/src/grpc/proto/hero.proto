@@ -1,0 +1,24 @@
+syntax = "proto3";
+
+package hero;
+
+service HeroService {
+  rpc FindOne (HeroById) returns (Hero) {}
+  rpc FindAll (Empty) returns (Heroes) {}
+}
+
+message HeroById {
+  int32 id = 1;
+}
+
+message Hero {
+  int32 id = 1;
+  string name = 2;
+  string power = 3;
+}
+
+message Heroes {
+  repeated Hero heroes = 1;
+}
+
+message Empty {}

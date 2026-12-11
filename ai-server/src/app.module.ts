@@ -14,10 +14,17 @@ import Appload, {databaseConfig, dbConfig, type DBConfig, jwtConfig, redisConfig
 import { TypeOrmModule  } from '@nestjs/typeorm';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { RequestLoggerMiddleware } from './middleware/request-logger.middleware';
+import { ApiKeyMiddleware } from './middleware/apiKeyMiddleware';
+import { ErrorHandlerMiddleware } from './middleware/errorHandler.middleware';
+import { TransformRequestMiddleware } from './middleware/transformRequest.middleware';
+import { ValidationMiddleware } from './middleware/validation.middleware';
+import { HeroModule } from './grpc/hero/hero.module';
+import { GrpcModule } from './grpc/grpcClient/grpc.module';
 
 let dbCfg: DBConfig;
 @Module({
   imports: [
+    GrpcModule,
     ConfigModule.forRoot({
       isGlobal: true,
       envFilePath: ['.env', '.env.local'],
@@ -55,7 +62,8 @@ let dbCfg: DBConfig;
     ThrottlerModule.forRoot([{
       ttl: 60_000, // 时间窗口：60秒
       limit: 10, // 最大请求数
-    }])
+    }]),
+    HeroModule
   ],
   controllers: [AppController, HealthController],
   providers: [
@@ -84,6 +92,6 @@ let dbCfg: DBConfig;
 })
 export class AppModule implements NestModule{
   configure(consumer: MiddlewareConsumer):void {
-    consumer.apply(RequestLoggerMiddleware).forRoutes('*');
+    consumer.apply(RequestLoggerMiddleware, ApiKeyMiddleware, ErrorHandlerMiddleware, TransformRequestMiddleware, ValidationMiddleware).forRoutes('*');
   }
 }
