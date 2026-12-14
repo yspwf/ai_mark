@@ -52,4 +52,6 @@ export const actionEdges = {
   apologize: "apologize",
   introduce_capabilities: "introduce_capabilities",
   use_tools: "use_tools", // ★
+  write_confirm: "write_confirm", // ★
+  execute_write: "execute_write", // ★
 } as const;

@@ -16,17 +16,28 @@ function printHelp() {
 `);
 }
 
+// function fmtCounters(s: CSStateType): string {
+//   return [
+//     `awaiting=${s.awaiting ?? "null"}`,
+//     `paused=${s.queryPaused}`,
+//     `askRounds=${s.askRounds}`,
+//     `clarify=${s.clarifyRounds}`,
+//     `offTopic=${s.offTopicCount}`,
+//     `frustrated=${s.frustratedCount}`,
+//     `decline=${s.declineCount}`,
+//   ].join(" | ");
+// }
+
+
 function fmtCounters(s: CSStateType): string {
   return [
-    `awaiting=${s.awaiting ?? "null"}`,
-    `paused=${s.queryPaused}`,
-    `askRounds=${s.askRounds}`,
-    `clarify=${s.clarifyRounds}`,
-    `offTopic=${s.offTopicCount}`,
-    `frustrated=${s.frustratedCount}`,
+    `awaiting=${s.awaiting ?? "null"}`, `paused=${s.queryPaused}`,
+    `askRounds=${s.askRounds}`, `clarify=${s.clarifyRounds}`,
+    `offTopic=${s.offTopicCount}`, `frustrated=${s.frustratedCount}`,
     `decline=${s.declineCount}`,
   ].join(" | ");
 }
+
 
 async function main() {
 //   if (!process.env.GLM_API_KEY) {
@@ -35,7 +46,8 @@ async function main() {
 //   }
 
   // 动态导入：llm.ts 在模块加载时就校验 key，放在 key 检查之后更友好
-  const { graph } = await import("./graph");
+  const { graph } = await import("./graph-live");
+  const { invokeTurn } = await import("./client");
   const g = graph as unknown as {
     invoke: (input: { messages: HumanMessage[] }, config: object) => Promise<unknown>;
     getState: (config: object) => Promise<{ values: CSStateType }>;
@@ -65,12 +77,27 @@ async function main() {
       continue;
     }
 
+    // if (input === "/state") {
+    //   const s = (await graph.getState({ configurable: { thread_id: threadId } })).values;
+    //   console.log(`[状态] action=${s.action ?? "null"} | ${fmtCounters(s)}`);
+    //   console.log(`[消息数] ${s.messages.length}`);
+    //   continue;
+    // }
+
     if (input === "/state") {
-      const s = (await g.getState(config)).values;
+      const s = (await graph.getState({ configurable: { thread_id: threadId } })).values;
       console.log(`[状态] action=${s.action ?? "null"} | ${fmtCounters(s)}`);
+      // ★ 新增：确认门 + 回执
+      if (s.pendingWrite) {
+        console.log(`[待确认] ${s.pendingWrite.summary}（${s.pendingWrite.toolName}，id=${s.pendingWrite.id.slice(0, 8)}）`);
+      }
+      if (s.writeReceipt) {
+        console.log(`[回执] ${s.writeReceipt.receiptId} | ${s.writeReceipt.toolName} | ${s.writeReceipt.status}${s.writeReceipt.deduped ? " | 命中幂等" : ""}`);
+      }
       console.log(`[消息数] ${s.messages.length}`);
       continue;
     }
+
 
     try {
     //   const before = (await g.getState(config)).values;
@@ -84,7 +111,9 @@ async function main() {
 
     //   console.log(`\n客服> ${reply}`);
     //   console.log(`[账本] action=${after.action ?? "?"} | ${fmtCounters(after)}`);
-        const r = await invokeTurn(threadId, input);
+
+        const r = await invokeTurn(threadId, input, graph as never);
+        
         console.log(`\n客服> ${r.display}`);
         console.log(`[账本] action=${r.state.action ?? "?"} | ${fmtCounters(r.state)}`);
     } catch (err) {
