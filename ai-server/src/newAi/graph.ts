@@ -1,50 +1,39 @@
-import { StateGraph, START, END, MemorySaver } from '@langchain/langgraph';
-import type { CompiledStateGraph } from '@langchain/langgraph';
-import { CSState } from './state.js';
-import type { CSStateType } from './state.js';
-import { CONFIG } from './config.js';
-import { preRoute, classify, orderAgent, awaitClarification, generalAnswer, generalAwaitOrder, greeting, nonBusiness, ambiguous, handoff, resumeDeferred } from './nodes.js';
+import { StateGraph, START, MemorySaver } from "@langchain/langgraph";
+import { CSState } from "./state";
+import { createNodes } from "./nodes";
+import { createRealBrain } from "./brain";
+import { llm } from "./llm";
+import { afterUnderstand, actionRoute, actionEdges } from "./routes";
 
-function intentRoute(state: CSStateType): string {
-  const confidence = state.activeConfidence ?? 0;
-  switch (state.activeIntent) {
-    case 'system_control': return 'handoff';
-    case 'business_specific': return confidence >= CONFIG.thresholds.businessSpecific ? 'order_agent' : 'ambiguous';
-    case 'business_general': return confidence >= CONFIG.thresholds.businessGeneral ? 'general_answer' : 'ambiguous';
-    case 'greeting': return confidence >= CONFIG.thresholds.greeting ? 'greeting' : 'ambiguous';
-    case 'non_business': return confidence >= CONFIG.thresholds.nonBusiness ? 'non_business' : 'ambiguous';
-    default: return 'ambiguous';
-  }
+/**
+ * 图结构：每轮用户输入都是一次完整执行，没有 interrupt、没有节点内循环。
+ *   START → understand（LLM 理解）→ decide（程序决策+记账）→ 行为节点 → END
+ * "跨轮得体"的账本保存在 state 计数器中，由 checkpointer 持久化。
+ */
+export function buildGraph(brain = createRealBrain(llm)) {
+  const nodes = createNodes(brain);
+  const retry = { retryPolicy: { maxAttempts: 2 } };
+
+  return new StateGraph(CSState)
+    .addNode("understand", nodes.understand, retry)
+    .addNode("decide", nodes.decide)
+    .addNode("ask_order", nodes.askOrder, retry)
+    .addNode("help_order", nodes.helpOrder, retry)
+    .addNode("query_order", nodes.queryOrder, retry)
+    .addNode("answer_new", nodes.answerNew, retry)
+    .addNode("resume_order", nodes.resumeOrder, retry)
+    .addNode("cancel", nodes.cancel, retry)
+    .addNode("handoff", nodes.handoff, retry)
+    .addNode("chat", nodes.chat, retry)
+    .addNode("clarify", nodes.clarify, retry)
+    .addNode("honest_decline", nodes.honestDecline, retry)
+    .addNode("apologize", nodes.apologize, retry)
+    .addNode("introduce_capabilities", nodes.introduceCapabilities, retry)
+    .addNode("use_tools", nodes.useTools, retry)
+    .addEdge(START, "understand")
+    .addConditionalEdges("understand", afterUnderstand, { decide: "decide" })
+    .addConditionalEdges("decide", actionRoute, actionEdges)
+    .compile({ checkpointer: new MemorySaver() });
 }
 
-const intentEdges = { order_agent: 'order_agent', general_answer: 'general_answer', greeting: 'greeting', non_business: 'non_business', ambiguous: 'ambiguous', handoff: 'handoff' } as const;
-
-const builder = new StateGraph(CSState)
-  .addNode('pre_route', preRoute)
-  .addNode('classify', classify)
-  .addNode('order_agent', orderAgent)
-  .addNode('await_clarification', awaitClarification)
-  .addNode('general_answer', generalAnswer)
-  .addNode('general_await_order', generalAwaitOrder)
-  .addNode('greeting', greeting)
-  .addNode('non_business', nonBusiness)
-  .addNode('ambiguous', ambiguous)
-  .addNode('handoff', handoff)
-  .addNode('resume_deferred', () => ({}))
-  .addNode('next_intent', resumeDeferred)
-  .addEdge(START, 'pre_route')
-  .addConditionalEdges('pre_route', (s) => s.activeIntent === 'system_control' ? 'handoff' : 'classify', { handoff: 'handoff', classify: 'classify' })
-  .addConditionalEdges('classify', intentRoute, intentEdges)
-  .addConditionalEdges('order_agent', (s) => s.activeIntent === 'system_control' ? 'handoff' : s.clarificationQuestion ? 'await_clarification' : 'resume_deferred', { handoff: 'handoff', await_clarification: 'await_clarification', resume_deferred: 'resume_deferred' })
-  .addConditionalEdges('await_clarification', (s) => s.activeIntent === 'system_control' ? 'handoff' : s.clarificationQuestion ? 'await_clarification' : s.nextStep ?? 'classify', { handoff: 'handoff', await_clarification: 'await_clarification', classify: 'classify', order_agent: 'order_agent' })
-  .addEdge('general_answer', 'general_await_order')
-  .addConditionalEdges('general_await_order', (s) => s.orderId ? 'resume_deferred' : s.nextStep ?? 'classify', { resume_deferred: 'resume_deferred', order_agent: 'order_agent', classify: 'classify' })
-  .addEdge('greeting', 'resume_deferred')
-  .addEdge('non_business', 'resume_deferred')
-  .addConditionalEdges('ambiguous', (s) => s.activeIntent === 'system_control' ? 'handoff' : 'resume_deferred', { handoff: 'handoff', resume_deferred: 'resume_deferred' })
-  .addConditionalEdges('resume_deferred', (s) => s.intentCursor < s.deferredIntents.length ? 'next' : 'done', { next: 'next_intent', done: END })
-  .addConditionalEdges('next_intent', intentRoute, intentEdges)
-  .addEdge('handoff', END);
-
-type GraphDefinition = typeof CSState;
-export const graph: CompiledStateGraph<CSStateType, typeof CSState.Update, string, GraphDefinition, GraphDefinition> = builder.compile({ checkpointer: new MemorySaver() });
+export const graph = buildGraph();

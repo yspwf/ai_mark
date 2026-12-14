@@ -1,350 +1,326 @@
-import { interrupt, Command } from "@langchain/langgraph";
-import {
-  HumanMessage,
-  SystemMessage,
-  AIMessage,
-} from "@langchain/core/messages";
-import { llm } from "./llm.js";
-import { CONFIG, HANDOFF_KEYWORDS, ORDER_EXTRACT_REGEX, ORDER_FORMAT_REGEX } from "./config.js";
-import { getTrimmedHistory } from "./context.js";
-import { findOrder } from "./order-repository.js";
-import { classifyTool, queryOrderTool, askClarificationTool } from "./tools.js";
-import {
-  INTENT_PROMPT,
-  ORDER_AGENT_PROMPT,
-  GENERAL_PROMPT,
-  GREETING_PROMPT,
-  NON_BUSINESS_PROMPT,
-} from "./prompts.js";
-import type { CSStateType, Intent } from "./state.js";
+import { AIMessage, type BaseMessage } from "@langchain/core/messages";
+import { CONFIG, ORDER_FORMAT_REGEX, ORDER_EXTRACT_REGEX } from "./config";
+import { dialogue, type BrainDeps } from "./brain";
+import type { CSStateType, ActionType } from "./state";
+import { ALL_READ_TOOLS } from "./tools";
 
-// ─────────────────────────────────────────────
-// 节点 0：前置规则（最高优先级，不进 LLM）
-// ─────────────────────────────────────────────
-export function preRoute(state: CSStateType): Partial<CSStateType> {
-  const last = state.messages.at(-1);
-  const text = typeof last?.content === "string" ? last.content : "";
-  if (HANDOFF_KEYWORDS.some((k) => text.includes(k))) {
-    return { activeIntent: "system_control", handoffReason: "system_control_keyword" };
-  }
-  return { activeIntent: undefined, generalAnswer: undefined, clarificationQuestion: undefined, nextStep: undefined };
+/** 提取最近 2 条 AI 回复作为"已说过的话"事实，防跨轮机械重复（跳过工具中间消息） */
+function recentAiFacts(
+  messages: BaseMessage[]
+): Record<string, string> | undefined {
+  const recent = messages
+    .filter(
+      (m) => m.getType() === "ai" && !((m as AIMessage).tool_calls?.length)
+    )
+    .slice(-2)
+    .map((m, i) => `${i + 1}) ${String(m.content)}`)
+    .join("\n");
+  return recent ? { "已经说过的话（不要重复）": recent } : undefined;
 }
 
-// ─────────────────────────────────────────────
-// 节点 1：多标签分类（strict: true + 代码重排）
-// ─────────────────────────────────────────────
-export async function classify(state: CSStateType): Promise<Partial<CSStateType>> {
-  const history = await getTrimmedHistory(state.messages, 1024);
+export function createNodes(brain: BrainDeps) {
+  // ── 节点 1：理解（把账本一起交给大脑） ──
+  async function understand(state: CSStateType): Promise<Partial<CSStateType>> {
+    const turn = await brain.understand(state.messages, {
+      awaiting: state.awaiting,
+      queryPaused: state.queryPaused,
+      clarifyRounds: state.clarifyRounds,
+      offTopicCount: state.offTopicCount,
+      frustratedCount: state.frustratedCount,
+      declineCount: state.declineCount,
+    });
+    return { turn };
+  }
 
-  const bound = llm.bindTools([classifyTool], {
-    tool_choice: { type: "function", function: { name: "classify_intent" } },
-    strict: true, // API 层强制 schema
-  });
-  const resp = await bound.invoke([
-    new SystemMessage(INTENT_PROMPT),
-    ...history,
-  ]);
+  // ── 节点 2：决策（纯程序：路由 + 记账） ──
+  function decide(state: CSStateType): Partial<CSStateType> {
+    const turn = state.turn!;
+    const has = (i: string) => turn.intents.includes(i as never);
+    const awaiting = state.awaiting === "order_id";
 
-  const call = resp.tool_calls?.[0];
-  if (!call) {
-    console.error("[classify] tool_call missing, raw:", resp.content);
+    // ★ 确定性护栏：消息里有合法订单号，直接查，不依赖 LLM 判 provide_order_id
+    const lastHuman = [...state.messages]
+      .reverse()
+      .find((m) => m.getType() === "human");
+    const lastText = typeof lastHuman?.content === "string" ? lastHuman.content : "";
+    const hasValidOrderId = ORDER_EXTRACT_REGEX.test(lastText);
+
+    let action: ActionType;
+    if (has("cancel")) action = "cancel";
+    else if (has("handoff")) action = "handoff";
+    // ★ needs_tools 必须在正则护栏之前：物流查询往往带单号，要进工具通道
+    else if (has("needs_tools")) action = "use_tools";
+    else if (hasValidOrderId) action = "query_order";
+    else if (has("provide_order_id")) action = "query_order";
+    else if (has("capabilities")) action = "introduce_capabilities";
+    else if (has("unsupported")) action = "honest_decline";
+    else if (has("frustrated")) action = "apologize";
+    else if (has("query_order") || has("continue_order")) {
+      action = awaiting ? "help_order" : "ask_order";
+    } else if (has("order_help")) action = "help_order";
+    else if (has("new_question")) action = "answer_new";
+    else if (has("greeting")) action = "chat";
+    else action = "clarify";
+
+    // ★ 记账规则：各计数器只在自己的动作里保留，其他动作一律归零（use_tools 同理全归零）
     return {
-      activeIntent: "ambiguous",
-      activeConfidence: 0.3,
-      deferredIntents: [],
-      intentCursor: 0,
+      action,
+      clarifyRounds: action === "clarify" ? state.clarifyRounds : 0,
+      offTopicCount: action === "answer_new" ? state.offTopicCount : 0,
+      frustratedCount: action === "apologize" ? state.frustratedCount : 0,
+      declineCount: action === "honest_decline" ? state.declineCount : 0,
     };
   }
 
-  const parsed = classifyTool.schema.parse(call.args);
-
-  // 固定优先级重排，保证确定性（不依赖模型排列顺序）
-  const PRIORITY: Intent[] = [
-    "business_specific",
-    "business_general",
-    "greeting",
-    "non_business",
-    "ambiguous",
-  ];
-  const sorted = [...parsed.intents].sort(
-    (a, b) => PRIORITY.indexOf(a.intent) - PRIORITY.indexOf(b.intent)
-  );
-  const primary = sorted[0]!;
-  const deferred = sorted.slice(1).map((i) => i.intent);
-
-  return {
-    intents: parsed.intents,
-    activeIntent: primary.intent,
-    activeConfidence: primary.confidence,
-    deferredIntents: deferred,
-    intentCursor: 0,
-  };
-}
-
-// ─────────────────────────────────────────────
-// 节点 2a：具体订单 Agent（兜底 + 强制澄清）
-// ─────────────────────────────────────────────
-export async function orderAgent(
-  state: CSStateType
-): Promise<Partial<CSStateType> | Command> {
-  const history = await getTrimmedHistory(state.messages);
-  const bound = llm.bindTools([queryOrderTool, askClarificationTool], {
-    tool_choice: "required",
-    strict: true,
-  });
-  const resp = await bound.invoke([
-    new SystemMessage(ORDER_AGENT_PROMPT),
-    ...history,
-  ]);
-
-  const call = resp.tool_calls?.[0];
-  if (!call) {
-    console.error("[orderAgent] tool_call missing, raw:", resp.content);
-    return enterClarify(state, "我需要再确认一下，请问能提供订单号吗？", ["orderId"]);
-  }
-
-  if (call.name === "ask_clarification") {
-    const args = askClarificationTool.schema.parse(call.args);
-    return enterClarify(state, args.question, args.missingFields);
-  }
-
-  if (call.name === "query_order") {
-    const parsed = queryOrderTool.schema.safeParse(call.args);
-    if (!parsed.success) {
-      return forceClarify(state, parsed.error.issues.map((i) => i.message).join("；"));
-    }
-    if (parsed.data.ambiguity.trim()) {
-      return forceClarify(state, parsed.data.ambiguity);
-    }
-    if (parsed.data.confidence < CONFIG.thresholds.orderConfidence) {
-      return forceClarify(state, "订单号置信度不足");
-    }
-    const orderId = parsed.data.orderId;
-    const providedByUser = state.messages.some(message =>
-      message.getType() === 'human' && typeof message.content === 'string' &&
-      (message.content.match(/ORD-\d{6}(?!\d)/g) ?? []).some(id => id === orderId),
-    );
-    if (!ORDER_FORMAT_REGEX.test(orderId) || !providedByUser) {
-      return forceClarify(state, '请提供完整、明确的订单号');
-    }
-
-    let orderData;
-    try {
-      orderData = await findOrder(orderId);
-    } catch {
-      return { orderId: undefined, orderData: undefined, clarifyRounds: 0,
-        messages: [new AIMessage('【模拟查询】订单查询暂时不可用，请稍后重试。')] };
-    }
-    if (!orderData) {
-      return { orderId: undefined, orderData: undefined, clarifyRounds: 0,
-        messages: [new AIMessage(`【模拟查询】未找到订单 ${orderId}，请核对订单号。`)] };
-    }
-    const reply = `【模拟查询】订单 ${orderData.orderId} 当前状态：${orderData.status}，物流信息：${orderData.logistics}，${orderData.eta}。`;
+  // ── 行为节点 ──
+  async function askOrder(state: CSStateType): Promise<Partial<CSStateType>> {
+    const rounds = state.askRounds + 1;
+    const instruction =
+      rounds >= CONFIG.maxAskRounds
+        ? "用户多次未能提供订单号。告知可以在App'我的订单'页或下单短信中查找；如果还是找不到，说明可以稍后再试。"
+        : `用户想查询订单，但还没有提供完整有效的订单号（用户大意：${state.turn?.summary}）。请用户提供订单号（ORD- 加 6 位数字，如 ORD-123456）。
+注意：本轮系统没有执行任何订单查询，禁止描述、引用或暗示任何查询结果或订单状态。`;
+    const reply = await brain.compose(dialogue(state.messages), instruction);
     return {
-      orderId,
-      orderData,
-      clarifyRounds: 0,
       messages: [new AIMessage(reply)],
+      awaiting: "order_id",
+      queryPaused: false,
+      askRounds: rounds,
     };
   }
 
-  throw new Error(`未预期的工具: ${call.name}`);
-}
-
-async function forceClarify(
-  state: CSStateType,
-  reason: string
-): Promise<Partial<CSStateType> | Command> {
-  const history = await getTrimmedHistory(state.messages);
-  const bound = llm.bindTools([askClarificationTool], {
-    tool_choice: { type: "function", function: { name: "ask_clarification" } },
-    strict: true,
-  });
-  const resp = await bound.invoke([
-    new SystemMessage(ORDER_AGENT_PROMPT),
-    ...history,
-    new SystemMessage(
-      `上一次调用 query_order 未通过检查：${reason}。请调用 ask_clarification，并把 orderId 放进 missingFields。`
-    ),
-  ]);
-  const call = resp.tool_calls?.[0];
-  if (!call) {
-    return enterClarify(state, "请问您要查询的订单号是多少？", ["orderId"]);
-  }
-  const args = askClarificationTool.schema.parse(call.args);
-  return enterClarify(state, args.question, args.missingFields);
-}
-
-/**
- * 记录澄清问题，由单独的节点执行 interrupt，避免恢复时重复调用模型。
- */
-function enterClarify(
-  state: CSStateType,
-  question: string,
-  missingFields: string[]
-): Partial<CSStateType> | Command {
-  const rounds = state.clarifyRounds + 1;
-  if (rounds > CONFIG.maxClarifyRounds) {
+  async function helpOrder(state: CSStateType): Promise<Partial<CSStateType>> {
+    const reply = await brain.compose(
+      dialogue(state.messages),
+      `用户在订单号上遇到困难（用户原话大意：${state.turn?.summary}）。给出查找指引，并温和询问是否还需要继续查询。`,
+      {
+        查找指引: "购物平台'我的订单'页面、下单成功短信",
+        ...recentAiFacts(state.messages),
+      }
+    );
     return {
-      activeIntent: "system_control",
-      handoffReason: "clarify_loop_exceeded",
-      clarifyRounds: 0,
+      messages: [new AIMessage(reply)],
+      awaiting: "order_id",
+      askRounds: state.askRounds,
     };
   }
 
-  return {
-    clarifyRounds: rounds,
-    clarificationQuestion: question,
-    clarificationFields: missingFields,
-  };
-}
+  async function queryOrder(state: CSStateType): Promise<Partial<CSStateType>> {
+    const turn = state.turn!;
+    const lastHuman = [...state.messages]
+      .reverse()
+      .find((m) => m.getType() === "human");
+    const text = typeof lastHuman?.content === "string" ? lastHuman.content : "";
+    const orderId =
+      ORDER_EXTRACT_REGEX.exec(text)?.[0] ??
+      (turn.orderIdCandidate && ORDER_FORMAT_REGEX.test(turn.orderIdCandidate)
+        ? turn.orderIdCandidate
+        : null);
 
-export function awaitClarification(state: CSStateType): Partial<CSStateType> {
-  const question = state.clarificationQuestion ?? "请提供订单号。";
-  const userReply = interrupt({ question, missingFields: state.clarificationFields }) as string;
-  if (HANDOFF_KEYWORDS.some((keyword) => userReply.includes(keyword))) {
-    return { messages: [new AIMessage(question), new HumanMessage(userReply)], activeIntent: 'system_control', handoffReason: 'system_control_keyword', clarificationQuestion: undefined };
-  }
-  if (state.clarificationFields.includes('orderId') && !ORDER_EXTRACT_REGEX.test(userReply)) {
-    if (state.clarifyRounds >= CONFIG.maxClarifyRounds) {
-      return { messages: [new AIMessage(question), new HumanMessage(userReply)], activeIntent: 'system_control', handoffReason: 'clarify_loop_exceeded', clarificationQuestion: undefined };
+    if (!orderId) {
+      const reply = await brain.compose(
+        dialogue(state.messages),
+        `用户似乎提供了订单号但格式不对（原文：${turn.orderIdCandidate ?? "无"}）。告知需要完整订单号（ORD- 加 6 位数字），请核对后重新发送。`
+      );
+      return { messages: [new AIMessage(reply)], awaiting: state.awaiting };
     }
-    return { messages: [new AIMessage(question), new HumanMessage(userReply)], clarifyRounds: state.clarifyRounds + 1 };
-  }
-  return { messages: [new AIMessage(question), new HumanMessage(userReply)], clarificationQuestion: undefined, clarifyRounds: 0, nextStep: state.clarificationFields.includes('orderId') ? 'order_agent' : 'classify' };
-}
 
-// ─────────────────────────────────────────────
-// 节点 2b-1：通用咨询回答（LLM 调用，interrupt 之前不重跑的关键）
-// ─────────────────────────────────────────────
-export async function generalAnswer(
-  state: CSStateType
-): Promise<Partial<CSStateType>> {
-  // resume 时如果已有缓存回答，跳过 LLM
-  if (state.generalAnswer) return {};
-
-  const history = await getTrimmedHistory(state.messages);
-  const resp = await llm.invoke([
-    new SystemMessage(GENERAL_PROMPT),
-    ...history,
-  ]);
-  const answer = typeof resp.content === "string" ? resp.content : String(resp.content);
-
-  // 如果用户已经给过 orderId，直接回答，不 interrupt
-  if (state.orderId) {
+    const result = await brain.findOrder(orderId);
+    const facts: Record<string, string> = { 订单号: result.orderId };
+    let instruction: string;
+    switch (result.status) {
+      case "found":
+        facts["订单状态"] = result.orderStatus!;
+        facts["更新时间"] = result.updatedAt!;
+        instruction =
+          "告知用户订单查询结果。只陈述给出的状态和时间，不要推测后续物流节点或送达时间。";
+        break;
+      case "not_found":
+        instruction = "告知未找到该订单，请用户核对订单号是否正确。不要猜测原因。";
+        break;
+      case "forbidden":
+        instruction =
+          "告知该订单无法为当前账号查询（权限限制），建议核对是否本人订单。不要透露订单任何信息。";
+        break;
+      case "error":
+        instruction = "告知订单系统暂时不可用，请稍后重试。不要编造订单状态。";
+        break;
+    }
+    const reply = await brain.compose(dialogue(state.messages), instruction, facts);
     return {
-      generalAnswer: answer,
-      messages: [new AIMessage(answer)],
+      messages: [new AIMessage(reply)],
+      orderResult: result,
+      awaiting: null,
+      queryPaused: false,
+      askRounds: 0,
     };
   }
-  return { generalAnswer: answer };
-}
 
-// ─────────────────────────────────────────────
-// 节点 2b-2：通用咨询等待单号（纯 interrupt，重跑无副作用）
-// ─────────────────────────────────────────────
-export function generalAwaitOrder(
-  state: CSStateType
-): Partial<CSStateType> {
-  // 已有 orderId 或不需要 interrupt 时直接跳过
-  if (state.orderId) return {};
-
-  const answer = state.generalAnswer ?? "这类问题需要结合您的具体订单判断。";
-  const userReply = interrupt({
-    question: answer,
-    missingFields: ["orderId"],
-  }) as string;
-
-  const m = userReply.match(ORDER_EXTRACT_REGEX);
-  if (m?.[0]) {
+  async function answerNew(state: CSStateType): Promise<Partial<CSStateType>> {
+    const wasWaiting = state.awaiting === "order_id";
+    const count = wasWaiting ? state.offTopicCount + 1 : 0;
+    let instruction: string;
+    if (!wasWaiting) {
+      instruction =
+        "回应用户的新问题。不知道或做不到的事如实说明，不承诺时效、赔付、退货资格等无法确认的事。";
+    } else if (count <= CONFIG.maxPullBack) {
+      instruction =
+        "用户换了话题，先回答/回应新问题（不知道就如实说），最后用一句话询问是否还需要继续查询订单。";
+    } else {
+      instruction =
+        "用户已连续多次换话题。只回应新问题，不要再主动提订单查询；语气自然，不表现出不耐烦。";
+    }
+    const reply = await brain.compose(
+      dialogue(state.messages),
+      instruction,
+      recentAiFacts(state.messages)
+    );
     return {
-        messages: [
-          new AIMessage(answer),
-          new HumanMessage(userReply),
-        ],
-        generalAnswer: undefined,
-        nextStep: "order_agent",
+      messages: [new AIMessage(reply)],
+      awaiting: wasWaiting ? "order_id" : null,
+      queryPaused: wasWaiting,
+      offTopicCount: count,
     };
   }
-  return {
-      messages: [
-        new AIMessage(answer),
-        new HumanMessage(userReply),
-      ],
-      generalAnswer: undefined,
-      nextStep: "classify",
-  };
-}
 
-// ─────────────────────────────────────────────
-// 节点 2c：寒暄
-// ─────────────────────────────────────────────
-export async function greeting(state: CSStateType): Promise<Partial<CSStateType>> {
-  const history = await getTrimmedHistory(state.messages, 1024);
-  const resp = await llm.invoke([
-    new SystemMessage(GREETING_PROMPT),
-    ...history,
-  ]);
-  return { messages: [new AIMessage(String(resp.content))] };
-}
-
-// ─────────────────────────────────────────────
-// 节点 2d：非业务
-// ─────────────────────────────────────────────
-export async function nonBusiness(state: CSStateType): Promise<Partial<CSStateType>> {
-  const history = await getTrimmedHistory(state.messages, 1024);
-  const resp = await llm.invoke([
-    new SystemMessage(NON_BUSINESS_PROMPT),
-    ...history,
-  ]);
-  return { messages: [new AIMessage(String(resp.content))] };
-}
-
-// ─────────────────────────────────────────────
-// 节点 2e：模糊澄清
-// ─────────────────────────────────────────────
-export function ambiguous(state: CSStateType): Partial<CSStateType> {
-  const rounds = state.clarifyRounds + 1;
-  if (rounds > CONFIG.maxClarifyRounds) {
+  async function resumeOrder(state: CSStateType): Promise<Partial<CSStateType>> {
+    const reply = await brain.compose(
+      dialogue(state.messages),
+      "用户表示继续查询订单。请用户提供订单号。"
+    );
     return {
-      activeIntent: "system_control",
-      handoffReason: "ambiguous_loop_exceeded",
-      clarifyRounds: 0,
+      messages: [new AIMessage(reply)],
+      awaiting: "order_id",
+      queryPaused: false,
     };
   }
-  return {
-    clarifyRounds: rounds,
-    messages: [
-      new AIMessage(
-        "抱歉，我还不太确定您的意思。您是想查询订单、处理物流或售后问题吗？可以具体说一下～"
-      ),
-    ],
-  };
-}
 
-// ─────────────────────────────────────────────
-// 节点 2f：转人工
-// ─────────────────────────────────────────────
-export function handoff(state: CSStateType): Partial<CSStateType> {
-  return {
-    messages: [new AIMessage("好的，正在为您转接人工客服，请稍候～")],
-  };
-}
-
-// ─────────────────────────────────────────────
-// 节点 3：多标签兜底——串行续跑 deferred 意图
-// ─────────────────────────────────────────────
-export function resumeDeferred(
-  state: CSStateType
-): Partial<CSStateType> | Command {
-  const nextCursor = state.intentCursor;
-  if (nextCursor >= state.deferredIntents.length) {
-    return { deferredIntents: [], intentCursor: 0 };
+  /** 取消：区分"取消查询"与"纯告别"——有流程在跑才说"已停止" */
+  async function cancel(state: CSStateType): Promise<Partial<CSStateType>> {
+    const hasFlow = state.awaiting === "order_id" || state.queryPaused;
+    const reply = await brain.compose(
+      dialogue(state.messages),
+      hasFlow
+        ? "用户取消了查询。简短确认已停止，欢迎随时再来。不要追问任何信息。"
+        : "用户在告别或表示不想继续对话。简短友好地道别，不追问、不推销任何功能。"
+    );
+    return {
+      messages: [new AIMessage(reply)],
+      awaiting: null,
+      queryPaused: false,
+      askRounds: 0,
+    };
   }
-  const nextIntent = state.deferredIntents[nextCursor]!;
+
+  async function handoff(state: CSStateType): Promise<Partial<CSStateType>> {
+    const reply = await brain.compose(
+      dialogue(state.messages),
+      "用户希望转人工。诚实说明：人工服务尚未接入，当前无法转接；表达歉意，说明可继续尝试自助服务。禁止说'正在为您转接'。"
+    );
+    return {
+      messages: [new AIMessage(reply)],
+      awaiting: null,
+      queryPaused: false,
+    };
+  }
+
+  async function chat(state: CSStateType): Promise<Partial<CSStateType>> {
+    const reply = await brain.compose(
+      dialogue(state.messages),
+      "回应用户的寒暄，简短友好，可顺势询问需要什么帮助。",
+      recentAiFacts(state.messages)
+    );
+    return { messages: [new AIMessage(reply)] };
+  }
+
+  async function clarify(state: CSStateType): Promise<Partial<CSStateType>> {
+    const rounds = state.clarifyRounds + 1;
+    let instruction: string;
+    if (rounds === 1) {
+      instruction = "没能理解用户的意思。友好地请用户具体说明需求（如查订单、咨询问题）。";
+    } else if (rounds === 2) {
+      instruction =
+        "再次没能理解用户。这次不要笼统追问，改为列出选项：'您可以：1) 发送订单号查询订单状态；2) 描述您遇到的售后问题'。";
+    } else {
+      instruction =
+        "多次未能理解用户。停止追问，礼貌说明暂时无法定位需求，欢迎用户稍后换种说法再来，不再输出新的问题。";
+    }
+    const reply = await brain.compose(
+      dialogue(state.messages),
+      instruction,
+      recentAiFacts(state.messages)
+    );
+    return { messages: [new AIMessage(reply)], clarifyRounds: rounds };
+  }
+
+  /** 能力拒绝：第 maxDecline 次起不再重复推销功能 */
+  async function honestDecline(
+    state: CSStateType
+  ): Promise<Partial<CSStateType>> {
+    const n = state.declineCount + 1;
+    const instruction =
+      n >= CONFIG.maxDecline
+        ? `用户再次请求系统做不到的事（大意：${state.turn?.summary}）。简短说明办不到即可，不要再推销订单查询功能。`
+        : `用户请求的事超出系统能力（大意：${state.turn?.summary}）。诚实说明办不到，不找借口、不假装可以；然后给出系统实际能提供的帮助（如提供订单号查询状态）。`;
+    const reply = await brain.compose(dialogue(state.messages), instruction, {
+      系统能力:
+        "根据订单号查询订单状态/物流轨迹；查询退换货政策；一般咨询解答（不承诺时效、赔付、退货资格）",
+    });
+    return { messages: [new AIMessage(reply)], declineCount: n };
+  }
+
+  /** 不满：第 maxFrustrated 次起收口，不再推销功能 */
+  async function apologize(state: CSStateType): Promise<Partial<CSStateType>> {
+    const n = state.frustratedCount + 1;
+    const instruction =
+      n >= CONFIG.maxFrustrated
+        ? "用户已连续多次表达不满。停止解释、不再推销任何功能，用一两句话礼貌收尾。"
+        : "用户对服务表达了不满。不辩解、不还嘴、不过度道歉；简短承认能力有限，说明只能根据订单号被动查询当前状态。禁止说'帮您盯着''有更新通知您'等暗示主动跟踪或推送的话。";
+    const reply = await brain.compose(dialogue(state.messages), instruction);
+    return { messages: [new AIMessage(reply)], frustratedCount: n };
+  }
+
+  /** 介绍系统能力（内容来自固定清单，零编造风险；★ 清单已含新工具） */
+  async function introduceCapabilities(
+    state: CSStateType
+  ): Promise<Partial<CSStateType>> {
+    const reply = await brain.compose(
+      dialogue(state.messages),
+      "用户询问你能做什么。基于以下能力清单如实介绍，不要夸大。",
+      {
+        能力清单:
+          "支持：1) 根据订单号查询订单状态；2) 根据订单号查询物流轨迹；3) 查询退换货政策；4) 一般咨询解答。暂不支持：查天气、联系配送员、修改配送信息、查库存、列出全部订单、代办退单、转人工。",
+      }
+    );
+    return { messages: [new AIMessage(reply)] };
+  }
+
+  /** ★ 新节点：工具通道（loop 收在节点内部；不写 orderResult——它保持"确定性查询"语义） */
+  async function useTools(state: CSStateType): Promise<Partial<CSStateType>> {
+    const newMsgs = await brain.agentLoop(state.messages, ALL_READ_TOOLS);
+    return {
+      messages: newMsgs,
+      awaiting: null,
+      queryPaused: false,
+      askRounds: 0,
+    };
+  }
+
   return {
-      activeIntent: nextIntent,
-      activeConfidence: 1, // deferred 不重复阈值判断
-      intentCursor: nextCursor + 1,
+    understand,
+    decide,
+    askOrder,
+    helpOrder,
+    queryOrder,
+    answerNew,
+    resumeOrder,
+    cancel,
+    handoff,
+    chat,
+    clarify,
+    honestDecline,
+    apologize,
+    introduceCapabilities,
+    useTools,
   };
 }

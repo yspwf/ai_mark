@@ -1,84 +1,77 @@
 import { StateSchema, MessagesValue } from "@langchain/langgraph";
 import * as z from "zod";
 
-export const IntentEnum = z.enum([
-  "business_specific",
-  "business_general",
-  "greeting",
-  "non_business",
-  "ambiguous",
-  "system_control",
+export const TurnUnderstanding = z.object({
+  intents: z.array(
+    z.enum([
+      "query_order",
+      "provide_order_id",
+      "order_help",
+      "new_question",
+      "continue_order",
+      "cancel",
+      "handoff",
+      "greeting",
+      "unsupported",
+      "frustrated",
+      "capabilities",
+      "unclear",
+      "needs_tools"
+    ])
+  ),
+  orderIdCandidate: z.string().optional(),
+  summary: z.string(),
+});
+export type TurnUnderstandingType = z.infer<typeof TurnUnderstanding>;
+
+export const ActionEnum = z.enum([
+  "ask_order",
+  "help_order",
+  "query_order",
+  "answer_new",
+  "resume_order",
+  "cancel",
+  "handoff",
+  "chat",
+  "clarify",
+  "honest_decline",
+  "apologize",
+  "introduce_capabilities",
+  "use_tools"
 ]);
-export type Intent = z.infer<typeof IntentEnum>;
+export type ActionType = z.infer<typeof ActionEnum>;
 
-type CSFields = {
-  messages: typeof MessagesValue;
-  intents: z.ZodDefault<z.ZodArray<z.ZodObject<{
-    intent: typeof IntentEnum;
-    confidence: z.ZodNumber;
-    reason: z.ZodString;
-  }>>>;
-  activeIntent: z.ZodOptional<typeof IntentEnum>;
-  activeConfidence: z.ZodOptional<z.ZodNumber>;
-  deferredIntents: z.ZodDefault<z.ZodArray<typeof IntentEnum>>;
-  intentCursor: z.ZodDefault<z.ZodNumber>;
-  orderId: z.ZodOptional<z.ZodString>;
-  orderData: z.ZodOptional<z.ZodObject<{
-    orderId: z.ZodString;
-    status: z.ZodString;
-    logistics: z.ZodString;
-    eta: z.ZodString;
-  }>>;
-  generalAnswer: z.ZodOptional<z.ZodString>;
-  clarificationQuestion: z.ZodOptional<z.ZodString>;
-  clarificationFields: z.ZodDefault<z.ZodArray<z.ZodString>>;
-  nextStep: z.ZodOptional<z.ZodEnum<{ order_agent: 'order_agent'; classify: 'classify' }>>;
-  clarifyRounds: z.ZodDefault<z.ZodNumber>;
-  handoffReason: z.ZodOptional<z.ZodString>;
-};
+export const OrderResultSchema = z.object({
+  status: z.enum(["found", "not_found", "forbidden", "error"]),
+  orderId: z.string(),
+  orderStatus: z.string().optional(),
+  updatedAt: z.string().optional(),
+});
 
-export const CSState: StateSchema<CSFields> = new StateSchema({
-  messages: MessagesValue, // MessagesValue 自动追加，适合多轮
-
-  // ── 多标签分类结果 ──
-  intents: z
-    .array(
-      z.object({
-        intent: IntentEnum,
-        confidence: z.number(),
-        reason: z.string(),
-      })
-    )
-    .default([]),
-
-  // ── 当前执行的主意图 ──
-  activeIntent: IntentEnum.optional(),
-  activeConfidence: z.number().optional(),
-
-  // ── 多标签兜底：次要意图队列 + 串行游标 ──
-  deferredIntents: z.array(IntentEnum).default([]),
-  intentCursor: z.number().default(0),
-
-  // ── 订单上下文 ──
-  orderId: z.string().optional(),
-  orderData: z
-    .object({
-      orderId: z.string(),
-      status: z.string(),
-      logistics: z.string(),
-      eta: z.string(),
-    })
-    .optional(),
-
-  // ── 通用咨询回答缓存（interrupt 拆分后使用） ──
-  generalAnswer: z.string().optional(),
-  clarificationQuestion: z.string().optional(),
-  clarificationFields: z.array(z.string()).default([]),
-  nextStep: z.enum(['order_agent', 'classify']).optional(),
-
-  // ── 澄清计数 / 转人工原因 ──
+export const CSState = new StateSchema({
+  messages: MessagesValue,
+  /** 本轮 LLM 理解结果（每轮覆盖） */
+  turn: TurnUnderstanding.optional(),
+  /** 澄清状态机核心：null=无等待；"order_id"=正在等订单号 */
+  awaiting: z.nullable(z.literal("order_id")).default(null),
+  /** 原查询是否因换话题而暂停 */
+  queryPaused: z.boolean().default(false),
+  /** 已追问订单号几轮 */
+  askRounds: z.number().default(0),
+  /** 连续 unclear 几轮（clarify 话术三档递进） */
   clarifyRounds: z.number().default(0),
-  handoffReason: z.string().optional(),
+  /** 连续换话题几次（第 2 次起不再拉回） */
+  offTopicCount: z.number().default(0),
+  /** ★ 连续不满次数（第 2 次起收口不推销） */
+  frustratedCount: z.number().default(0),
+  /** ★ 连续能力拒绝次数（第 2 次起不再推销功能） */
+  declineCount: z.number().default(0),
+  /** 本轮程序决策出的动作 */
+  action: ActionEnum.optional(),
+  /** 订单查询的结构化事实（唯一来源，respond 只能引用它） */
+  orderResult: OrderResultSchema.optional(),
+  pendingWrite: PendingWriteSchema.nullable().default(null),
+  writeReceipt: WriteReceiptSchema.nullable().default(null),
 });
 
 export type CSStateType = typeof CSState.State;
