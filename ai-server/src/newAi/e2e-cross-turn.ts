@@ -1,6 +1,6 @@
 import { buildGraph } from "./graph";
 import { invokeTurn } from "./client";
-import type { BrainDeps, UnderstandContext } from "./brain";
+import type { BrainDeps, UnderstandContext } from "./brain1";
 import type { OrderResult } from "./order-repository";
 import type { TurnUnderstandingType } from "./state";
 

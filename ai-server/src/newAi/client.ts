@@ -55,18 +55,22 @@ export async function invokeTurn(
   const config = { configurable: { thread_id: threadId } };
   const before = await g.getState(config);
   const msgCount = before.values.messages?.length ?? 0;
-
   await g.invoke({ messages: [new HumanMessage(userInput)] }, config);
-
   const after = (await g.getState(config)).values;
-  // ★ display 跳过带 tool_calls 的中间 AIMessage（content 为空），只取真正的最终回复
+  // ★ display 跳过带 s 的中间 AIMessage（content 为空），只取真正的最终回复
   const newAi = after.messages
     .slice(msgCount)
     .filter(
       (m) => m.getType() === "ai" && !((m as AIMessage).tool_calls?.length)
     );
+  // ★ 修复：一轮可能产出多条 AI 消息（回执 + 队列跟进等），全部按序拼接。
+  //   只取最后一条会把回执吞掉——用户永远看不到自己的受理号
+  const display = newAi
+    .map((m) => String(m.content ?? "").trim())
+    .filter((t) => t !== "")
+    .join("\n\n");
   return {
-    display: String(newAi.at(-1)?.content ?? ""),
+    display: display || "(无回复)",
     awaiting: after.awaiting,
     queryPaused: after.queryPaused,
     state: after,

@@ -328,12 +328,11 @@
 import { AIMessage, type BaseMessage } from "@langchain/core/messages";
 import { randomUUID } from "node:crypto";
 import { CONFIG, ORDER_FORMAT_REGEX, ORDER_EXTRACT_REGEX } from "./config";
-import { dialogue, type BrainDeps, type UnderstandContext } from "./brain";
+import { dialogue, type BrainDeps, type UnderstandContext } from "./brain1";
 import type { CSStateType, ActionType } from "./state";
 import { ALL_READ_TOOLS, ALL_WRITE_TOOLS } from "./tools";
 import { executeWriteIdempotent } from "./write-repository";
 import { audit } from "./audit";
-import { nullish } from "zod";
 
 /** 提取最近 2 条 AI 回复作为"已说过的话"事实，防跨轮机械重复（跳过工具中间消息） */
 // function recentAiFacts(
@@ -346,6 +345,7 @@ import { nullish } from "zod";
 //     .join("\n");
 //   return recent ? { "已经说过的话（不要重复）": recent } : undefined;
 // }
+
 
 /** 提取最近 2 条 AI 回复作为"已说过的话"事实，防跨轮机械重复
  *  （跳过工具中间消息）。没有可提取的回复时返回空对象——调用方永远拿到 Record */
