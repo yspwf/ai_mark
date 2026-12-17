@@ -201,6 +201,7 @@ import { tool } from "@langchain/core/tools";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { findOrder, getLogistics, type OrderStatus } from "./order-repository";
+import { PRODUCTS, searchProducts } from "./products";
 
 // ── 读工具（可进 agentLoop）──────────────────────────
 const safeJson = (v: unknown) => JSON.stringify(v, null, 2);
@@ -292,3 +293,38 @@ export const ALL_WRITE_TOOLS: WriteTool[] = [
     },
   },
 ];
+
+
+
+
+/** 产品检索读工具——推荐前必调（understand 走专设节点时由程序直调 searchProducts，此工具供 agentLoop 自助查询用） */
+export const searchProductsTool = tool(
+  async ({ keyword, scenario, maxPrice }) =>
+    JSON.stringify(
+      searchProducts({ keyword, scenario, maxPrice }).map((p) => ({
+        id: p.id, name: p.name, price: p.price, highlights: p.highlights, scenarios: p.scenarios,
+      }))
+    ),
+  {
+    name: "search_products",
+    description: "按关键词、场景标签或价格上限检索商品。推荐商品前必须调用。",
+    schema: z.object({
+      keyword: z.string().optional(),
+      scenario: z.string().optional(),
+      maxPrice: z.number().optional(),
+    }),
+  }
+);
+
+export const getProductTool = tool(
+  async ({ id }) => {
+    const p = PRODUCTS.find((x) => x.id === id);
+    return p ? JSON.stringify(p) : "商品不存在";
+  },
+  {
+    name: "get_product",
+    description: "按商品 ID 查商品详情（规格、亮点、适用场景）",
+    schema: z.object({ id: z.string() }),
+  }
+);
+// ALL_READ_TOOLS 数组里追加这两个

@@ -87,6 +87,12 @@ const UNDERSTAND_PROMPT = `你是客服系统的意图理解模块。根据对�
 8. 用户询问"你能做什么/会什么"时判 capabilities。
 9. 只有真正无法判断（如无意义乱码）时才用 unclear。
 10. 只输出结构化结果，不生成回复。
+11. 用户想购买商品或求推荐 → product_recommend；同时抽取预算/品类/使用场景到 slotCandidates（键：budget_max、category、scenario，值取原文）。
+    例："预算300以内想买个耳机" → product_recommend + slotCandidates{budget_max:"300",category:"耳机"}。
+12. 用户描述使用场景或痛点求产品（"程序员手腕疼""熬夜盯屏"）→ scenario_match；场景描述放 slotCandidates.scenario。
+13. 用户购买犹豫（太贵/再想想/算了/有优惠吗）→ hesitant。
+14. 用户担心质量/发货/尺寸（不针对已下单的物流追踪）→ worry。
+15. 用户强烈失望、要全部退款、再也不来了、投诉 → churn_risk（比 frustrated 更重：frustrated 是不满，churn_risk 是要走）。
 ${CAPABILITIES}`;
 
 export function createRealBrain(llm: ChatOpenAI): BrainDeps {

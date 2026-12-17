@@ -162,5 +162,3 @@ export async function getLogistics(orderId: string): Promise<LogisticsResult> {
   if (!gate.ok) return gate.result as LogisticsResult;
   return { status: "found", orderId, trace: gate.order.trace, currentLocation: gate.order.currentLocation };
 }
-
-
