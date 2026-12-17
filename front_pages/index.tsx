@@ -13,6 +13,7 @@ import './index.css';
 // import KnowledgeGraphChart from './knowledgeGraphChart';
 
 import Editor from './editor/index';
+import RQCenterClient from './RQCenterClient';
 
 // import { DiffEditor } from '@monaco-editor/react';
 
@@ -52,7 +53,7 @@ import Editor from './editor/index';
 
 createRoot(root).render(
     <StrictMode>
-        <Editor/>
+        <RQCenterClient/>
         {/* <DiffPanel/> */}
 
         {/* <UserRadarChart/>
