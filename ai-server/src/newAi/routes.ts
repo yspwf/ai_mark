@@ -94,4 +94,9 @@ export const actionEdges = {
   account_recovery: "account_recovery",
   fill_slot: "fill_slot",
   ask_slot: "ask_slot",
+  recommend_product: "recommend_product", // ★ 新增
+  scenario_match: "scenario_match", // ★ 新增
+  activate_intent: "activate_intent",
+  reassure: "reassure",
+  retain: "retain",
 } as const;

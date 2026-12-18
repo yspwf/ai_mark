@@ -9,12 +9,12 @@ export function getRequiredSlots(tool: WriteTool): string[] {
 }
 
 /** 缺槽判定：undefined / null / 空白串都算缺 */
-export function missingSlots(tool: WriteTool, args: Record<string, unknown>): string[] {
-  return getRequiredSlots(tool).filter((k) => {
-    const v = args[k];
-    return v === undefined || v === null || (typeof v === "string" && v.trim() === "");
-  });
-}
+// export function missingSlots(tool: WriteTool, args: Record<string, unknown>): string[] {
+//   return getRequiredSlots(tool).filter((k) => {
+//     const v = args[k];
+//     return v === undefined || v === null || (typeof v === "string" && v.trim() === "");
+//   });
+// }
 
 const SHARED_SLOTS = ["orderId"];
 
@@ -45,3 +45,16 @@ export function fillMissingSlots(
   }
   return merged;
 }
+
+export function missingSlots(tool: WriteTool, args: Record<string, unknown>): string[] {
+  const shape = tool.schema.shape as Record<string, z.ZodTypeAny>;
+  return Object.entries(shape)
+    .filter(([key, field]) => {
+      if (args[key] !== undefined && args[key] !== "") return false;
+      // ★ optional 字段不算缺——投诉的 orderId 就是 optional，不该追问。
+      // 用 safeParse(undefined) 判断而非 instanceof ZodOptional：兼容 .default() 等变体
+      return !field.safeParse(undefined).success;
+    })
+    .map(([key]) => key);
+}
+

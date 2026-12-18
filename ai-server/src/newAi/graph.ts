@@ -113,6 +113,11 @@ export function buildGraph(brain = createRealBrain(llm)) {
     .addNode("write_confirm", nodes.writeConfirm, retry) // 写通道不挂额外重试：幂等键在仓库层兜底
     .addNode("execute_write", nodes.executeWrite)
     .addNode("account_recovery", nodes.accountRecovery, retry) // ★
+    .addNode("recommend_product", nodes.recommendProduct, retry)
+    .addNode("scenario_match", nodes.scenarioMatch, retry)
+    .addNode("activate_intent", nodes.activateIntent, retry)
+    .addNode("reassure", nodes.reassure, retry)
+    .addNode("retain", nodes.retain, retry)
     .addNode("fill_slot", nodes.fillSlot)   // 纯程序+compose，不挂 retry
     .addNode("ask_slot", nodes.askSlot)
     .addEdge(START, "understand")

@@ -326,7 +326,8 @@ export const ActionType = z.enum([
   "ask_order", "help_order", "query_order", "answer_new", "resume_order",
   "cancel", "handoff", "chat", "clarify", "honest_decline", "apologize",
   "introduce_capabilities", "use_tools", "write_confirm", "execute_write",
-  "account_recovery", "fill_slot", "ask_slot",
+  "account_recovery", "fill_slot", "ask_slot", "recommend_product", "scenario_match",
+  "activate_intent", "reassure", "retain"
 ]);
 export type ActionType = z.infer<typeof ActionType>;
 
