@@ -10,4 +10,6 @@ export const llm: ChatOpenAI = new ChatOpenAI({
   apiKey: GLM_API_KEY,
   temperature: 0,
   configuration: { baseURL: BASE_URL },
+  maxRetries: 2,        // ★ 加这一行：5xx/超时/连接重置自动指数退避重试
+  timeout: 30_000,       // ★ 顺手加：单次调用超时上限，防挂死
 });

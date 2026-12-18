@@ -129,3 +129,51 @@ export async function invokeTurnStream(
     state: after,
   };
 }
+
+
+
+// client.ts
+export async function invokeTurnWithRetry(
+  threadId: string,
+  userInput: string,
+  g: ChatGraph,
+  maxRetries = 1   // ★ 轮级重试要保守：图一次跑多个 LLM 调用，重试成本是模型级的数倍
+): Promise<TurnResult> {
+  const config = { configurable: { thread_id: threadId } };
+  let lastErr: unknown;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const before = (await g.getState(config)).values;
+    const msgCount = before.messages?.length ?? 0;
+
+    try {
+      return await invokeTurn(threadId, userInput, g);  // 或 invokeTurnStream
+    } catch (e) {
+      lastErr = e;
+      // ★ 关键前置检查：失败后看 state 有没有推进
+      const after = (await g.getState(config)).values;
+      const stateAdvanced = (after.messages?.length ?? 0) > msgCount
+        || after.awaiting !== before.awaiting;
+
+      if (stateAdvanced) {
+        // 图在中途真实推进过（部分节点已提交）——★ 禁止整轮重试，
+        // 会重复追加 human 消息/重复跑已完成的节点。
+        // 有 checkpointer 时正确姿势是断点续跑，不是重新 invoke
+        throw new Error(
+          `本轮执行中断但状态已部分写入，勿整轮重试。原因: ${e instanceof Error ? e.message : e}`
+        );
+      }
+      // state 未动 = 干净失败，可以安全重试
+      if (attempt < maxRetries) {
+        const delayMs = 2 ** attempt * 1000;
+        console.warn(`[轮级重试] ${delayMs}ms 后第 ${attempt + 1} 次重试`);
+        await new Promise((r) => setTimeout(r, delayMs));
+        continue;
+      }
+    }
+  }
+  throw new Error(`调用失败，已重试 ${maxRetries} 次。最终原因: ${
+    lastErr instanceof Error ? lastErr.message : lastErr
+  }`);
+}
+
