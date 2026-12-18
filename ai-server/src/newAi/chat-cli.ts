@@ -47,7 +47,7 @@ async function main() {
 
   // 动态导入：llm.ts 在模块加载时就校验 key，放在 key 检查之后更友好
   const { graph } = await import("./graph-live");
-  const { invokeTurn } = await import("./client");
+  const { invokeTurn, invokeTurnStream  } = await import("./client");
   const g = graph as unknown as {
     invoke: (input: { messages: HumanMessage[] }, config: object) => Promise<unknown>;
     getState: (config: object) => Promise<{ values: CSStateType }>;
@@ -112,10 +112,24 @@ async function main() {
     //   console.log(`\n客服> ${reply}`);
     //   console.log(`[账本] action=${after.action ?? "?"} | ${fmtCounters(after)}`);
 
-        const r = await invokeTurn(threadId, input, graph as never);
-        
-        console.log(`\n客服> ${r.display}`);
-        console.log(`[账本] action=${r.state.action ?? "?"} | ${fmtCounters(r.state)}`);
+        // const r = await invokeTurn(threadId, input, graph as never);
+
+
+
+        // ★ 旧写法（非流式）：
+        // const r = await invokeTurn(threadId, input, graph as never);
+        // console.log(`\n客服> ${r.display}`);
+
+        // ★ 新写法（流式）：消息按节点产出顺序逐条到达
+        process.stdout.write("\n客服> ");
+        const r = await invokeTurnStream(threadId, input, graph as never, (text) => {
+          process.stdout.write(text);
+        });
+        // 注意：内容已经在上面边收边打了，这里不要再打 r.display（会重复一遍）
+        console.log(`\n[账本] action=${r.state.action ?? "?"} | ${fmtCounters(r.state)}`);
+
+        // console.log(`\n客服> ${r.display}`);
+        // console.log(`[账本] action=${r.state.action ?? "?"} | ${fmtCounters(r.state)}`);
     } catch (err) {
       console.error(`[出错] ${err instanceof Error ? err.message : String(err)}`);
       console.error("（如果是网络/限流问题，直接重发上一条即可，状态未写入）");

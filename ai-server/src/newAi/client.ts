@@ -31,13 +31,24 @@
 // }
 
 
-import { AIMessage, HumanMessage } from "@langchain/core/messages";
+import { AIMessage, BaseMessage, HumanMessage } from "@langchain/core/messages";
 import type { CSStateType } from "./state";
+
+type ThreadConfig = {
+  configurable: { thread_id: string };
+  streamMode?: "updates";
+};
+
+type GraphUpdate = Record<string, Partial<CSStateType>>;
 
 /** 结构类型：真图（graph-live）和测试图都满足，turn-client 不依赖任何具体实例 */
 export type ChatGraph = {
-  invoke: (input: { messages: unknown[] }, config: object) => Promise<unknown>;
+  invoke: (input: { messages: BaseMessage[] }, config: object) => Promise<unknown>;
   getState: (config: object) => Promise<{ values: CSStateType }>;
+  stream: (
+    input: { messages: BaseMessage[] },
+    config: ThreadConfig
+  ) => Promise<AsyncIterable<GraphUpdate>>;
 };
 
 export type TurnResult = {
@@ -71,6 +82,48 @@ export async function invokeTurn(
     .join("\n\n");
   return {
     display: display || "(无回复)",
+    awaiting: after.awaiting,
+    queryPaused: after.queryPaused,
+    state: after,
+  };
+}
+
+
+export async function invokeTurnStream(
+  threadId: string,
+  userInput: string,
+  g: ChatGraph,
+  onDelta: (text: string, done: boolean) => void // ★ SSE 回调
+): Promise<TurnResult> {
+  const config = { configurable: { thread_id: threadId } };
+  const before = await g.getState(config);
+  const msgCount = before.values.messages?.length ?? 0;
+
+  // updates 模式：每个节点跑完推一次该节点的 state 增量。
+  // 内部 LLM 调用（understand/planner）不会以 token 形式出现——
+  // 它们的产物只体现在 state 字段里，display 层只看 messages
+  for await (const update of await g.stream(
+    { messages: [new HumanMessage(userInput)] },
+    { ...config, streamMode: "updates" }
+  )) {
+    const delta = Object.values(update)[0] as Partial<CSStateType> | undefined;
+    for (const m of delta?.messages ?? []) {
+      if (m.getType() !== "ai") continue;
+      const text = String(m.content ?? "").trim();
+      if (text) onDelta(text, false); // ★ 回执、队列推进消息在此逐条到达
+    }
+  }
+
+  // ★ 流完后取最终态：awaiting/账本必须以完整 state 为准，
+  // 不能从流中间拼（decide 的记账字段在流里看不全）
+  const after = (await g.getState(config)).values;
+  return {
+    display: after.messages
+      .slice(msgCount)
+      .filter((m) => m.getType() === "ai")
+      .map((m) => String(m.content ?? "").trim())
+      .filter((t) => t !== "")
+      .join("\n\n") || "(无回复)",
     awaiting: after.awaiting,
     queryPaused: after.queryPaused,
     state: after,
