@@ -134,7 +134,11 @@ const refundRequestSchema = z.object({
 });
 
 const complaintSchema = z.object({
-  orderId: z.string().regex(/^ORD-\d{6}$/).optional(), // 投诉可以不关联订单
+  // 规划模型可能用 null 或空字符串表示未关联订单。非空订单号仍须校验。
+  orderId: z.preprocess(
+    (value) => value === null || (typeof value === "string" && !value.trim()) ? undefined : value,
+    z.string().regex(/^ORD-\d{6}$/).optional()
+  ),
   category: z.enum(["商品质量", "物流", "扣款争议", "服务态度", "其他"]),
   detail: z.string(),
 });

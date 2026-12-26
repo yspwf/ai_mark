@@ -340,10 +340,20 @@ export type OperationLogEntry = WriteReceipt & { summary: string };
 
 const messagesReducer = (a: BaseMessage[], b: BaseMessage[]): BaseMessage[] => [...a, ...b];
 
+// ActionType 旁边加：
+export type DispatchSource = "rule" | "state" | "llm";
+
+
 export const CSState = Annotation.Root({
   messages: Annotation<BaseMessage[]>({ reducer: messagesReducer, default: () => [] }),
   turn: Annotation<TurnUnderstandingType>(),
   action: Annotation<ActionType>(),
+  // ★ 新增：本轮路由由哪一层决定（rule/state/llm），和 action 同轮赋值
+  dispatchSource: Annotation<DispatchSource | undefined>({
+    reducer: (_o, n) => n,          // 整体覆盖语义，和 awaiting 等字段一致
+    default: () => undefined,      // 无默认值：漏标的分支在账本里显示 src=?，不静默兜底
+  }),
+
   awaiting: Annotation<"order_id" | "write_confirm" | "slot" | null>({ reducer: (_o, n) => n, default: () => null }),
   queryPaused: Annotation<boolean>({ reducer: (_o, n) => n, default: () => false }),
   askRounds: Annotation<number>({ reducer: (_o, n) => n, default: () => 0 }),

@@ -1,4 +1,4 @@
-export const GLM_API_KEY = "sk-aaqvxuzrclquxrfjnufjcbwrudqotpgmvwuirnazzsmmeudw";
+export const GLM_API_KEY = "pk-bnrbthbmvkvxegstscknxiipbelullhrmkbhtivlaqobjweg";
 export const BASE_URL = "https://api.siliconflow.cn/v1";
 export const MODEL_NAME = "zai-org/GLM-5.3-Flash";
 

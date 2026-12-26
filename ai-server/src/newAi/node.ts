@@ -1237,7 +1237,7 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod"; // ★ 新增：enumOptions 判 ZodEnum 用
 import { CONFIG, ORDER_FORMAT_REGEX, ORDER_EXTRACT_REGEX } from "./config";
 import { dialogue, type BrainDeps, type UnderstandContext } from "./brain";
-import type { CSStateType, ActionType } from "./state";
+import type { CSStateType, ActionType, DispatchSource, TurnUnderstandingType } from "./state";
 import { executeWriteIdempotent } from "./write-repository";
 import { audit } from "./audit";
 import { ALL_READ_TOOLS, ALL_WRITE_TOOLS, ineligibleReason, type WriteTool } from "./tools"; // ★ 引入 WriteTool 类型
@@ -1369,7 +1369,54 @@ function withHelpGiven(state: CSStateType): string[] {
 
 export function createNodes(brain: BrainDeps) {
   // ── 节点 1：理解（把账本一起交给大脑） ──
+  // async function understand(state: CSStateType): Promise<Partial<CSStateType>> {
+  //   const turn = await brain.understand(state.messages, {
+  //     awaiting: state.awaiting,
+  //     queryPaused: state.queryPaused,
+  //     clarifyRounds: state.clarifyRounds,
+  //     offTopicCount: state.offTopicCount,
+  //     frustratedCount: state.frustratedCount,
+  //     declineCount: state.declineCount,
+  //     missingSlots: state.awaiting === "slot" ? state.writeIntent?.missing ?? [] : undefined,
+  //   });
+  //   return {
+  //     turn,
+  //     // ★ L4：槽记忆合并——本轮候选覆盖旧值（最近优先）
+  //     rememberedSlots: { ...(state.rememberedSlots ?? {}), ...(turn.slotCandidates ?? {}) },
+  //   };
+  // }
+
+
+    // ── 节点 1：理解（把账本一起交给大脑） ──
   async function understand(state: CSStateType): Promise<Partial<CSStateType>> {
+    // ── ★ 规则快路径：正则命中 → 合成 turn，零 LLM 调用 ──
+    // 命中范围刻意收窄为两种零歧义输入：
+    //  a) 文本含合法订单号 → 合成 provide_order_id + slotCandidates.orderId
+    //     （写路径的单号永远来自程序正则，这里反而加固了该红线）
+    //  b) 整句就是"确认/好的/可以" → 合成 confirm_write
+    //     （门开时触发 execute_write；门没开时落到"空确认兜底"的 no_pending 诚实回复——两条路都和原来一致）
+    // 取消词不走快路径（正则只匹配确认词）——取消走模型判断是安全方向
+    const lastHuman = [...state.messages].reverse().find((m) => m.getType() === "human");
+    const lastText = typeof lastHuman?.content === "string" ? lastHuman.content : "";
+    const oidHit = ORDER_EXTRACT_REGEX.exec(lastText)?.[0];
+    const bareHit =
+      /^\s*(好的?|嗯|行)?\s*(确认|确定|可以|没问题)[吧哦的]?[。！!～~]*\s*$/.test(lastText);
+    if (oidHit || bareHit) {
+      return {
+        turn: {
+          intents: bareHit
+            ? (["confirm_write"] as TurnUnderstandingType["intents"])
+            : ([] as TurnUnderstandingType["intents"]),
+          orderIdCandidate: oidHit ?? undefined,
+          summary: lastText,
+          slotCandidates: oidHit ? { orderId: oidHit } : {},
+        } as TurnUnderstandingType,
+        rememberedSlots: oidHit
+          ? { ...(state.rememberedSlots ?? {}), orderId: oidHit }
+          : (state.rememberedSlots ?? {}),
+      };
+    }
+    // ↓ 原有 LLM 路径，一行不动
     const turn = await brain.understand(state.messages, {
       awaiting: state.awaiting,
       queryPaused: state.queryPaused,
@@ -1385,6 +1432,7 @@ export function createNodes(brain: BrainDeps) {
       rememberedSlots: { ...(state.rememberedSlots ?? {}), ...(turn.slotCandidates ?? {}) },
     };
   }
+
 
   // ── 节点 2：决策（纯程序：路由 + 记账） ──
   // function decide(state: CSStateType): Partial<CSStateType> {
@@ -1489,11 +1537,16 @@ export function createNodes(brain: BrainDeps) {
       /^\s*(好的?|嗯|行)?\s*(确认|确定|可以|没问题)[吧哦的]?[。！!～~]*\s*$/.test(lastText);
 
     let action: ActionType;
-    if (has("cancel")) action = "cancel";
-    else if (has("handoff")) action = "handoff";
+
+    // ★ src 无默认值：漏标的分支会让 TS 编译报错（"使用前未赋值"），不许静默兜底。
+    // 判别口诀：把 turn.intents 整个删掉这个分支还能路由吗？能 → state/rule；不能 → llm
+    let src: DispatchSource;
+
+    if (has("cancel")) { action = "cancel"; src = "llm"; }
+    else if (has("handoff")) { action = "handoff"; src = "llm"; }
     // ── confirm_write 三分支：顺序即优先级，缺一不可 ──
     // ① 真·确认门：门开着（awaiting=write_confirm + 有 pendingWrite）→ 闸2 执行
-    else if (writeConfirmPending && has("confirm_write")) action = "execute_write";
+    else if (writeConfirmPending && has("confirm_write")) { action = "execute_write"; src = "state"; }
     // ② 补槽/等单号阶段的"确认"：门还没开——接住并重申还缺什么。
     // ★ 保住 writeIntent，绝不落 execute_write 的 no_pending 分支（那会清空写意图）
     else if (
@@ -1502,11 +1555,12 @@ export function createNodes(brain: BrainDeps) {
       (has("confirm_write") || bareConfirm)
     ) {
       action = "ask_slot";
+      src = "state";
     }
     // ③ 空确认兜底：以上合法确认场景都不命中、无任何等待流程时的裸"确认"——
     // ★ 必须排在 confirm_write 系列最后。走 executeWrite 现成的 no_pending 分支：
     // 诚实回复"当前没有待确认的操作" + audit write_rejected
-    else if (has("confirm_write")) action = "execute_write";
+    else if (has("confirm_write")) { action = "execute_write"; src = "llm"; }
     // ── 写请求与槽位流程 ──
     // ★ 调序（修P2）：进行中的写流程优先于新的 write_request——
     // awaiting=slot/order_id 且有 writeIntent 时，"怎么投诉/我要投诉"这类话
@@ -1518,24 +1572,26 @@ export function createNodes(brain: BrainDeps) {
     else if (
       (state.awaiting === "order_id" || state.awaiting === "slot") &&
       state.writeIntent
-    )
+    ) {
       action = (hasCandidates || hasValidOrderId) ? "fill_slot" : "ask_slot";
-    else if (has("write_request")) action = "write_confirm";
+      src = "state";
+    }
+    else if (has("write_request")) { action = "write_confirm"; src = "llm"; }
     // ── 读工具与查询 ──
-    else if (has("needs_tools")) action = "use_tools";
-    else if (hasValidOrderId) action = "query_order";
-    else if (has("provide_order_id")) action = "query_order";
+    else if (has("needs_tools")) { action = "use_tools"; src = "llm"; }
+    else if (hasValidOrderId) { action = "query_order"; src = "rule"; }
+    else if (has("provide_order_id")) { action = "query_order"; src = "llm"; }
     // ── 能力与拒答 ──
-    else if (has("capabilities")) action = "introduce_capabilities";
-    else if (has("unsupported")) action = "honest_decline";
+    else if (has("capabilities")) { action = "introduce_capabilities"; src = "llm"; }
+    else if (has("unsupported")) { action = "honest_decline"; src = "llm"; }
     // ── 售前/售中/挽留 ──
-    else if (has("product_recommend")) action = "recommend_product";
-    else if (has("scenario_match")) action = "scenario_match";
-    else if (has("hesitant")) action = "activate_intent";
-    else if (has("worry")) action = "reassure";
-    else if (has("churn_risk")) action = "retain"; // ★ 排 frustrated 前：共现时挽留赢
-    else if (has("frustrated")) action = "apologize";
-    else if (has("account_recovery")) action = "account_recovery"; // ★ 放 order_help 前（更具体的赢）
+    else if (has("product_recommend")) { action = "recommend_product"; src = "llm"; }
+    else if (has("scenario_match")) { action = "scenario_match"; src = "llm"; }
+    else if (has("hesitant")) { action = "activate_intent"; src = "llm"; }
+    else if (has("worry")) { action = "reassure"; src = "llm"; }
+    else if (has("churn_risk")) { action = "retain"; src = "llm"; } // ★ 排 frustrated 前：共现时挽留赢
+    else if (has("frustrated")) { action = "apologize"; src = "llm"; }
+    else if (has("account_recovery")) { action = "account_recovery"; src = "llm"; } // ★ 放 order_help 前（更具体的赢）
     // ── 订单查询家族 ──
     // ★ L4：用户问"那个订单怎么样了"——本轮没给单号，但会话内出现过单号 → 直接查。
     // 红线：只兜查询路由，写路径永远不走槽记忆喂单
@@ -1545,15 +1601,18 @@ export function createNodes(brain: BrainDeps) {
       typeof state.rememberedSlots?.orderId === "string"
     ) {
       action = "query_order";
+      src = "state";
     } else if (has("query_order") || has("continue_order")) {
       action = awaiting ? "help_order" : "ask_order";
-    } else if (has("order_help")) action = "help_order";
-    else if (has("new_question")) action = "answer_new";
-    else if (has("greeting")) action = "chat";
-    else action = "clarify";
+      src = "llm";
+    } else if (has("order_help")) { action = "help_order"; src = "llm"; }
+    else if (has("new_question")) { action = "answer_new"; src = "llm"; }
+    else if (has("greeting")) { action = "chat"; src = "llm"; }
+    else { action = "clarify"; src = "llm"; }
 
     return {
       action,
+      dispatchSource: src, // ★ 新增：和 action 同分支赋值，禁止事后推断
       clarifyRounds: action === "clarify" ? state.clarifyRounds : 0,
       offTopicCount: action === "answer_new" ? state.offTopicCount : 0,
       frustratedCount: action === "apologize" ? state.frustratedCount : 0,
@@ -1875,22 +1934,12 @@ export function createNodes(brain: BrainDeps) {
     const plans = await brain.planWrite(dialogue(state.messages), ctx);
 
     if (plans.length === 0) {
-      // 非写请求（原 plan 为 null 的分支，原样保留）
-      // ★ 修：上一版这里有一行 // 注释写在了模板字符串内部——它会被发给 LLM 当指令。
-      // 写家族已有五个工具，不写死"退单/改地址"举例
-      const given = withHelpGiven(state);
-      const reply = await brain.compose(
-        dialogue(state.messages),
-        `根据"处境卡"回应用户：如果用户是想办理某项操作但信息不全，说明补齐后即可办理。
-红线：禁止声称执行了任何操作；系统能力以事实为准；本轮没有执行任何查询，禁止说'查不到'。`,
-        { ...askSituationFacts(state) } // ★ 修：删手写"系统能力"——factBlock 已带 CAPABILITIES
-      );
+      // 没有可执行计划时，不能假定缺的是订单号。
       return {
-        messages: [new AIMessage(reply)],
-        action: "ask_order",
-        awaiting: "order_id",
-        askRounds: state.askRounds + 1,
-        helpGiven: given,
+        messages: [new AIMessage("请再说明一下您想办理的事项和具体情况，方便我核对您的需求。")],
+        action: "clarify",
+        awaiting: null,
+        clarifyRounds: state.clarifyRounds + 1,
       };
     }
 
@@ -1940,6 +1989,11 @@ export function createNodes(brain: BrainDeps) {
     if (missing.length === 0) {
       // ★ 门开带队列返回；被预检/资格拒绝→自动推进（本轮实测的死信在这封死）
       return await gateAndAdvance(state, { ...first, args: firstArgs }, restFilled);
+    }
+
+    if (tool.name === "submit_complaint") {
+      const ask = await askSlotFor(state, tool.name, firstArgs, missing);
+      return { ...ask, pendingWrite: null, pendingIntents: restFilled };
     }
 
     // 缺槽 → 槽位等待态（只缺 orderId 时沿用 order_id 语义，向后兼容旧台阶）
@@ -2242,12 +2296,18 @@ export function createNodes(brain: BrainDeps) {
     };
     audit("write_pending", { id: pending.id, toolName: pending.toolName, args: pending.args });
 
-    const reply = await brain.compose(
-      dialogue(state.messages),
-      `请用户确认写操作："${plan.summary}"。明确说明：回复"确认"后系统才会执行，回复"取消"则放弃。禁止声称已执行或已受理。
+    let reply: string;
+    if (tool.name === "submit_complaint") {
+      const order = argOrderId ? `（订单 ${argOrderId}）` : "";
+      reply = `请核对投诉内容${order}：${args.category}，${args.detail}。回复“确认”后提交投诉，回复“取消”则放弃。`;
+    } else {
+      reply = await brain.compose(
+        dialogue(state.messages),
+        `请用户确认写操作："${plan.summary}"。明确说明：回复"确认"后系统才会执行，回复"取消"则放弃。禁止声称已执行或已受理。
 ★ 只确认"操作内容"这一项——禁止提及、列举或暗示用户本轮提到的其他请求（队列中的其他操作会各自单独确认）。`,
-      { 操作内容: plan.summary }
-    );
+        { 操作内容: plan.summary }
+      );
+    }
     return {
       messages: [new AIMessage(reply)],
       awaiting: "write_confirm",
@@ -2270,20 +2330,28 @@ export function createNodes(brain: BrainDeps) {
     const tool = ALL_WRITE_TOOLS.find((t) => t.name === toolName);
     const desc = tool?.description ?? "";
     const missingCn = missing.map(slotLabel); // ★ 修：人话标签，生参数名不给 LLM
-    const reply = await brain.compose(
-      dialogue(state.messages),
-      invalid
-        ? `用户提供的部分信息格式不正确（涉及：${missingCn.join("、")}）。说明需要的格式，请核对后重新发送。红线：本轮没有执行任何操作，禁止暗示查询结果或已提交。`
-        : `根据"处境卡"接住用户上一句话：还差 ${missingCn.join("、")}，请用户补充（严格按"本轮策略"：首次追问自然地要，不堆砌格式说明）。
+    const options = enumOptions(tool, missing);
+    let reply: string;
+    if (toolName === "submit_complaint") {
+      reply = `请${invalid ? "核对并重新提供" : "补充"}${missingCn.join("、")}。`;
+      if (missing.includes("category")) reply += `投诉分类可选：${Object.values(options).join("、")}。`;
+      if (missing.includes("orderId")) reply += "订单号格式为 ORD- 加六位数字。";
+    } else {
+      reply = await brain.compose(
+        dialogue(state.messages),
+        invalid
+          ? `用户提供的部分信息格式不正确（涉及：${missingCn.join("、")}）。说明需要的格式，请核对后重新发送。红线：本轮没有执行任何操作，禁止暗示查询结果或已提交。`
+          : `根据"处境卡"接住用户上一句话：还差 ${missingCn.join("、")}，请用户补充（严格按"本轮策略"：首次追问自然地要，不堆砌格式说明）。
 红线：本轮没有执行任何查询或操作，禁止暗示结果；不要预承诺能办成。
 ★ 禁止说"收到后我帮您提交/收到即办理"类的话——提交前必须经过用户的确认，确认请求只能由系统在信息补齐后发起；本轮只做一件事：要缺的信息。
 ★ 确认环节尚未开启——禁止请用户"回复确认"。
 可选分类只能引用事实里给出的可选值，禁止自创。`,
-      {
-        ...askSituationFacts(state, { goal: `办理${desc}`, missing: missingCn }),
-        ...enumOptions(tool, missing), // ★ 修：枚举可选值进 facts
-      }
-    );
+        {
+          ...askSituationFacts(state, { goal: `办理${desc}`, missing: missingCn }),
+          ...options,
+        }
+      );
+    }
     return {
       messages: [new AIMessage(reply)],
       action: "ask_slot" as const,

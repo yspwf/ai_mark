@@ -15,6 +15,7 @@
     "start:prod": "node dist/main",
     "lint": "oxlint --type-aware src/ test/",
     "test": "vitest run",
+    "chat": "ts-node --transpile-only src/newAi/chat-cli.ts",
     "test:new-ai:live": "node run-new-ai.mjs",
     "test:gmlai:live": "node run-gmlai.mjs",
     "test:new-glmai:live": "node run-new-glmai.mjs",

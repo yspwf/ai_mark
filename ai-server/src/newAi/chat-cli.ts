@@ -46,7 +46,27 @@ async function main() {
 //   }
 
   // 动态导入：llm.ts 在模块加载时就校验 key，放在 key 检查之后更友好
-  const { graph } = await import("./graph-live");
+  const { buildGraph } = await import("./graph");
+  const { createRealBrain } = await import("./brain");
+  const { llm } = await import("./llm");
+  const brain = createRealBrain(llm);
+
+  // SDK 的异步队列可能截断调用栈，在 CLI 边界补上失败阶段。
+  async function traceCall<T>(stage: string, call: () => Promise<T>): Promise<T> {
+    const start = performance.now();
+    try {
+      return await call();
+    } catch (err) {
+      console.error(`\n[${stage}] 调用失败，耗时 ${Math.round(performance.now() - start)} ms`);
+      throw err;
+    }
+  }
+
+  const graph = buildGraph({
+    ...brain,
+    planWrite: (...args) => traceCall("planWrite", () => brain.planWrite(...args)),
+    compose: (...args) => traceCall("compose", () => brain.compose(...args)),
+  });
   const { invokeTurn, invokeTurnStream  } = await import("./client");
   const g = graph as unknown as {
     invoke: (input: { messages: HumanMessage[] }, config: object) => Promise<unknown>;
@@ -126,13 +146,12 @@ async function main() {
           process.stdout.write(text);
         });
         // 注意：内容已经在上面边收边打了，这里不要再打 r.display（会重复一遍）
-        console.log(`\n[账本] action=${r.state.action ?? "?"} | ${fmtCounters(r.state)}`);
+        console.log(`[账本] action=${r.state.action ?? "?"} | src=${r.src ?? "?"} | llm=${r.llmCalls} | ${fmtCounters(r.state)}`);
 
         // console.log(`\n客服> ${r.display}`);
         // console.log(`[账本] action=${r.state.action ?? "?"} | ${fmtCounters(r.state)}`);
     } catch (err) {
-      console.error(`[出错] ${err instanceof Error ? err.message : String(err)}`);
-      console.error("（如果是网络/限流问题，直接重发上一条即可，状态未写入）");
+      console.error("\n[出错]", err instanceof Error ? err.stack ?? err.message : String(err));
     }
   }
 

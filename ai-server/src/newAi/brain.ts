@@ -7,6 +7,11 @@ import { type TurnUnderstandingType } from "./state";
 import { type OrderResult } from "./order-repository";
 import { ALL_WRITE_TOOLS } from "./tools";
 
+let llmCallCounter = 0;
+export function resetLlmCounter() { llmCallCounter = 0; }
+export function getLlmCalls() { return llmCallCounter; }
+
+
 /** 传给大脑的"账本"：程序只记账，大脑拿到账本自己决定怎么表达 */
 export interface UnderstandContext {
   awaiting: "order_id" | "write_confirm" | "slot" | null;
@@ -162,6 +167,8 @@ export function createRealBrain(llm: ChatOpenAI): BrainDeps {
 
       const counterDesc = `会话计数：连续未理解 ${ctx.clarifyRounds} 次；连续换话题 ${ctx.offTopicCount} 次；用户连续不满 ${ctx.frustratedCount} 次；能力外请求已被拒绝 ${ctx.declineCount} 次。`;
 
+      llmCallCounter++;
+
       const result = (await understander.invoke([
         new SystemMessage(UNDERSTAND_PROMPT),
         new SystemMessage(stateDesc),
@@ -184,6 +191,8 @@ export function createRealBrain(llm: ChatOpenAI): BrainDeps {
 【可以引用的事实，只能使用这些内容，禁止编造其他事实】
 - 系统能力（回答任何能力相关问题时以此为准）：${CAPABILITIES}
 ${Object.entries(facts).map(([k, v]) => `- ${k}: ${v}`).join("\n")}`;
+
+      llmCallCounter++;
 
       const resp = await llm.invoke([
         new SystemMessage(
@@ -208,10 +217,47 @@ ${Object.entries(facts).map(([k, v]) => `- ${k}: ${v}`).join("\n")}`;
     },
 
     /** 工具循环：LLM 决定调什么工具，程序负责执行、兜底和封顶 */
+//     async agentLoop(history, tools) {
+//       const bound = llm.bindTools(tools);
+//       const msgs: BaseMessage[] = [
+//         // ★ 修 P1：清除了模板字符串内的 "// ★ 修：删病句"的是"" 注释——注释在代码里，字符串只留干净指令
+//         new SystemMessage(
+//           `你是电商客服工具助手。基于工具返回的数据回答。
+// 规则：
+// - 只陈述工具真实返回的内容，禁止编造工具没有返回的信息。
+// - 工具执行失败就如实告知用户，同一工具不要重试超过一次。
+// - 拿到结果后用简洁中文回复（不超过 80 字），不要复述工具原始 JSON。`
+//         ),
+//         ...history,
+//       ];
+
+//       for (let i = 0; i < CONFIG.maxToolSteps; i++) {
+//         const ai = (await bound.invoke(msgs)) as AIMessage;
+//         msgs.push(ai);
+//         // ★ 修 P0：ai.s 不存在——原代码运行时永远 break，所有读工具静默失效
+//         if (!ai.tool_calls?.length) break;
+//         for (const tc of ai.tool_calls) {
+//           const t = tools.find((x) => x.name === tc.name);
+//           let out: string;
+//           try {
+//             if (!t) throw new Error(`未知工具：${tc.name}`);
+//             out = String(await t.invoke(tc.args));
+//           } catch (e) {
+//             out = `工具执行失败：${e instanceof Error ? e.message : e}`;
+//           }
+//           // ★ 修 P0：ToolMessage 的键是 tool_call_id，不是 _id——
+//           // _id 是消息自身标识，写错会导致 AIMessage/ToolMessage 配对断裂
+//           msgs.push(new ToolMessage({ tool_call_id: tc.id!, content: out }));
+//         }
+//       }
+//       return msgs.slice(1 + history.length);
+//     },
+
+
+        /** 工具循环：LLM 决定调什么工具，程序负责执行、兜底和封顶 */
     async agentLoop(history, tools) {
       const bound = llm.bindTools(tools);
       const msgs: BaseMessage[] = [
-        // ★ 修 P1：清除了模板字符串内的 "// ★ 修：删病句"的是"" 注释——注释在代码里，字符串只留干净指令
         new SystemMessage(
           `你是电商客服工具助手。基于工具返回的数据回答。
 规则：
@@ -221,28 +267,28 @@ ${Object.entries(facts).map(([k, v]) => `- ${k}: ${v}`).join("\n")}`;
         ),
         ...history,
       ];
-
       for (let i = 0; i < CONFIG.maxToolSteps; i++) {
+        llmCallCounter++; // ★ 计数放循环内：多轮工具调用计多次
         const ai = (await bound.invoke(msgs)) as AIMessage;
         msgs.push(ai);
-        // ★ 修 P0：ai.s 不存在——原代码运行时永远 break，所有读工具静默失效
+        // ★ 修 P0：AIMessage 的字段是 tool_calls，不是 s——原代码运行时永远 break，所有读工具静默失效
         if (!ai.tool_calls?.length) break;
         for (const tc of ai.tool_calls) {
           const t = tools.find((x) => x.name === tc.name);
           let out: string;
           try {
             if (!t) throw new Error(`未知工具：${tc.name}`);
-            out = String(await t.invoke(tc.args));
+            out = String(await t.invoke(tc.args as Record<string, unknown>));
           } catch (e) {
             out = `工具执行失败：${e instanceof Error ? e.message : e}`;
           }
-          // ★ 修 P0：ToolMessage 的键是 tool_call_id，不是 _id——
-          // _id 是消息自身标识，写错会导致 AIMessage/ToolMessage 配对断裂
+          // ★ 修 P0：ToolMessage 的键是 tool_call_id——写错会导致 AIMessage/ToolMessage 配对断裂
           msgs.push(new ToolMessage({ tool_call_id: tc.id!, content: out }));
         }
       }
       return msgs.slice(1 + history.length);
     },
+
 
     /** ★ 写操作规划：LLM 选工具、抽参数；程序后续校验参数、请求确认、执行 */
     async planWrite(history, _ctx) {
@@ -257,6 +303,8 @@ ${Object.entries(facts).map(([k, v]) => `- ${k}: ${v}`).join("\n")}`;
           ),
         })
       );
+
+      llmCallCounter++;
 
       // ★ 修 P1：清除了模板字符串内的 "// ★ 新增：三义分流" 注释——规则直接作为正文存在
       // ★ 映射块精修：①收窄"有问题"（防"订单有问题"误归商品质量）②detail 划清多诉求边界
