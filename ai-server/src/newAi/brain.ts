@@ -3,7 +3,7 @@ import type { StructuredTool } from "@langchain/core/tools";
 import type { ChatOpenAI } from "@langchain/openai";
 import { z } from "zod";
 import { CONFIG } from "./config";
-import { type TurnUnderstandingType } from "./state";
+import type { TurnUnderstandingType, WriteReceipt } from "./state";
 import { type OrderResult } from "./order-repository";
 import { ALL_WRITE_TOOLS } from "./tools";
 
@@ -14,6 +14,7 @@ export function getLlmCalls() { return llmCallCounter; }
 
 /** 传给大脑的"账本"：程序只记账，大脑拿到账本自己决定怎么表达 */
 export interface UnderstandContext {
+  writeReceipt?: WriteReceipt | null;
   awaiting: "order_id" | "write_confirm" | "slot" | null;
   missingSlots?: string[]; // 缺哪些槽
   queryPaused: boolean;
@@ -117,6 +118,8 @@ const UNDERSTAND_PROMPT = `你是客服系统的意图理解模块。根据对�
     "退单/退货" → 仍是 submit_return_request（退货流程含退款）；
     "我要投诉/帮我投诉/登记投诉" → write_request（submit_complaint），
     投诉内容抽到 slotCandidates.detail。说"我被扣了两笔"这类扣款争议 → category="扣款争议"。
+18. 结合历史和最近操作回执理解指代和追问，即使中间换过话题。用户在询问已登记操作的内容、关联对象或判断依据时标记 receipt_question。
+    区分对登记内容的追问、要求重新查询和要求发起新操作。仅提及订单号不代表要查询物流。历史查单不能证明投诉关联，也不能证明扣款事实。
 ${CAPABILITIES}`;
 
 export function createRealBrain(llm: ChatOpenAI): BrainDeps {
@@ -134,6 +137,7 @@ export function createRealBrain(llm: ChatOpenAI): BrainDeps {
     "provide_order_id",
     "order_help",
     "new_question",
+    "receipt_question",
     "continue_order",
     "cancel",
     "handoff",
@@ -173,6 +177,7 @@ export function createRealBrain(llm: ChatOpenAI): BrainDeps {
         new SystemMessage(UNDERSTAND_PROMPT),
         new SystemMessage(stateDesc),
         new SystemMessage(counterDesc),
+        ...(ctx.writeReceipt ? [new SystemMessage(`最近操作回执：${JSON.stringify(ctx.writeReceipt)}`)] : []),
         ...dialogue(history),
       ]));
 

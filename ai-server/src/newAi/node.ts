@@ -1390,8 +1390,8 @@ export function createNodes(brain: BrainDeps) {
     // ── 节点 1：理解（把账本一起交给大脑） ──
   async function understand(state: CSStateType): Promise<Partial<CSStateType>> {
     // ── ★ 规则快路径：正则命中 → 合成 turn，零 LLM 调用 ──
-    // 命中范围刻意收窄为两种零歧义输入：
-    //  a) 文本含合法订单号 → 合成 provide_order_id + slotCandidates.orderId
+    // 仅处理能由本地状态和本轮原文确定的输入：
+    //  a) 有回执且未等待补充时，含订单号的整句也要理解上下文。
     //     （写路径的单号永远来自程序正则，这里反而加固了该红线）
     //  b) 整句就是"确认/好的/可以" → 合成 confirm_write
     //     （门开时触发 execute_write；门没开时落到"空确认兜底"的 no_pending 诚实回复——两条路都和原来一致）
@@ -1401,7 +1401,8 @@ export function createNodes(brain: BrainDeps) {
     const oidHit = ORDER_EXTRACT_REGEX.exec(lastText)?.[0];
     const bareHit =
       /^\s*(好的?|嗯|行)?\s*(确认|确定|可以|没问题)[吧哦的]?[。！!～~]*\s*$/.test(lastText);
-    if (oidHit || bareHit) {
+    const directOrder = oidHit && (!state.writeReceipt || state.awaiting || ORDER_FORMAT_REGEX.test(lastText.trim()));
+    if (directOrder || bareHit) {
       return {
         turn: {
           intents: bareHit
@@ -1416,8 +1417,8 @@ export function createNodes(brain: BrainDeps) {
           : (state.rememberedSlots ?? {}),
       };
     }
-    // ↓ 原有 LLM 路径，一行不动
     const turn = await brain.understand(state.messages, {
+      writeReceipt: state.writeReceipt,
       awaiting: state.awaiting,
       queryPaused: state.queryPaused,
       clarifyRounds: state.clarifyRounds,
@@ -1577,6 +1578,7 @@ export function createNodes(brain: BrainDeps) {
       src = "state";
     }
     else if (has("write_request")) { action = "write_confirm"; src = "llm"; }
+    else if (has("receipt_question")) { action = "answer_new"; src = "llm"; }
     // ── 读工具与查询 ──
     else if (has("needs_tools")) { action = "use_tools"; src = "llm"; }
     else if (hasValidOrderId) { action = "query_order"; src = "rule"; }
@@ -1740,7 +1742,12 @@ export function createNodes(brain: BrainDeps) {
       instruction =
         "用户已连续多次换话题。只回应新问题，不要再主动提之前的操作；语气自然，不表现出不耐烦。";
     }
-    const reply = await brain.compose(dialogue(state.messages), instruction, recentAiFacts(state.messages));
+    let facts = recentAiFacts(state.messages);
+    if (state.turn?.intents.includes("receipt_question")) {
+      instruction = "根据回执解释用户追问的操作和依据。区分用户陈述、登记内容和已核实的事实。没有关联订单号时明确说明，禁止从历史查询推断关联。投诉登记不能证明扣款事实，不能声称已查过支付流水。";
+      facts = { ...facts, 最近操作回执: JSON.stringify(state.writeReceipt ?? null) };
+    }
+    const reply = await brain.compose(dialogue(state.messages), instruction, facts);
     return {
       messages: [new AIMessage(reply)],
       awaiting: wasWaiting ? state.awaiting : null,
@@ -2298,7 +2305,7 @@ export function createNodes(brain: BrainDeps) {
 
     let reply: string;
     if (tool.name === "submit_complaint") {
-      const order = argOrderId ? `（订单 ${argOrderId}）` : "";
+      const order = argOrderId ? `（关联订单 ${argOrderId}）` : "（未关联订单）";
       reply = `请核对投诉内容${order}：${args.category}，${args.detail}。回复“确认”后提交投诉，回复“取消”则放弃。`;
     } else {
       reply = await brain.compose(

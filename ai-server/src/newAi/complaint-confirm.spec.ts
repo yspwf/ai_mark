@@ -1,6 +1,6 @@
 import { AIMessage, HumanMessage } from "@langchain/core/messages";
 import { expect, it, vi } from "vitest";
-import type { BrainDeps, WritePlan } from "./brain";
+import { createRealBrain, type BrainDeps, type WritePlan } from "./brain";
 import { buildGraph } from "./graph";
 
 async function runComplaint(plans: WritePlan[]) {
@@ -33,7 +33,44 @@ it.each([undefined, "", null, "  "])("accepts an omitted complaint order ID (%j)
   expect(result.awaiting).toBe("write_confirm");
   expect(result.pendingWrite).toMatchObject({ toolName: "submit_complaint", args });
   expect(result.pendingWrite?.args.orderId).toBeUndefined();
+  expect(result.messages.at(-1)?.content).toContain("未关联订单");
   expect(result.messages.at(-1)?.content).toContain("扣款争议，重复扣款。回复“确认”后提交投诉，回复“取消”则放弃");
+});
+
+it.each([
+  [undefined, "你怎么知道是那笔订单被扣了两次？"],
+  ["ORD-123456", "刚才登记的跟 ORD-654321 有什么关系？"],
+] as const)("uses model intent and receipt after a topic change (%s)", async (orderId, question) => {
+  const understand = vi.fn().mockResolvedValue({ intents: ["receipt_question"], summary: "追问投诉依据" });
+  const compose = vi.fn().mockResolvedValue({ content: "模型根据登记信息生成的答复" });
+  const brain = createRealBrain({
+    withStructuredOutput: () => ({ invoke: understand }),
+    invoke: compose,
+  } as unknown as Parameters<typeof createRealBrain>[0]);
+  const graph = buildGraph(brain);
+  const receipt = {
+    toolName: "submit_complaint", status: "submitted", receiptId: "CMP-56857A19",
+    finishedAt: "2026-12-26T03:39:00Z", orderId,
+  };
+  const result = await graph.invoke({
+    writeReceipt: receipt,
+    rememberedSlots: { orderId: "ORD-654321" },
+    messages: [
+      new HumanMessage("今天天气好吗"),
+      new AIMessage("我无法查询天气。"),
+      new HumanMessage(question),
+    ],
+  }, { configurable: { thread_id: "complaint-follow-up" } });
+  expect(understand).toHaveBeenCalledTimes(1);
+  expect(compose).toHaveBeenCalledTimes(1);
+  for (const call of [understand, compose]) {
+    const messages = call.mock.calls[0][0];
+    expect(messages.at(-1).content).toBe(question);
+    expect(JSON.stringify(messages)).toContain(receipt.receiptId);
+  }
+  expect(result.dispatchSource).toBe("llm");
+  expect(result.writeReceipt).toEqual(receipt);
+  expect(result.messages.at(-1)?.content).toBe("模型根据登记信息生成的答复");
 });
 
 it.each([
