@@ -1,4 +1,4 @@
-import { PROMPT_VERSION } from "./state.js";
+import { PROMPT_VERSION } from "./state";
 
 type Level = "info" | "warn" | "error";
 
