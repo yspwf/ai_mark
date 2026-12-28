@@ -89,7 +89,7 @@ const dirPath = process.cwd();
     // const resultDirName = path.join(__dirname, '.');
     // console.log("resultDirName========", resultDirName)
     await moveDir(
-        path.join(__dirname, 'dist'),
+        path.join(__dirname, '../dist'),
         path.join(dirPath, targetDirectory),
     );
     console.log('构建产物已移动到 dist-electron/dist');

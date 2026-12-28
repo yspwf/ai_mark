@@ -4,8 +4,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-// import electron from 'vite-plugin-electron';
-// import renderer from 'vite-plugin-electron-renderer';
+import electron from 'vite-plugin-electron';
+import renderer from 'vite-plugin-electron-renderer';
 import { rmSync, existsSync } from 'node:fs';
 import removeConsole from 'vite-plugin-remove-console';
 import viteCompression from 'vite-plugin-compression';
@@ -26,47 +26,47 @@ export default defineConfig(({mode}) => {
                 // ext: '.gz'
                 algorithm: 'brotliCompress',
                 ext: '.br'
+            }),
+            electron([
+                { //主进程配置
+                    entry: 'electron/index.ts',
+                    onstart(options){
+                        // 启动electron项目
+                        // options.startup();
+                        options.startup(['.', '--no-sandbox']).then(r => {})
+                    },
+                    vite: {
+                        build: {
+                            //构建出口
+                            sourcemap: true,
+                            outDir: 'dist-electron/main',
+                            rolldownOptions: {
+                                external: ['child_process', 'electron']
+                            }
+                        }
+                    }
+                },
+                { //x渲染进程
+                    entry: 'electron/preload.ts',
+                    onstart(options){
+                        // 加载渲染进程配置
+                        options.reload();
+                    },
+                    vite: {
+                        build: {
+                            sourcemap: true,
+                            outDir: 'dist-electron/preload',
+                            rolldownOptions: {
+                                external: ['child_process', 'electron']
+                            }
+                        }
+                    }
+                }
+            ]),
+            renderer({
+                // 渲染进程融入node
+                // nodeIntegration: true,
             })
-            // electron([
-            //     { //主进程配置
-            //         entry: 'electron/index.ts',
-            //         onstart(options){
-            //             // 启动electron项目
-            //             // options.startup();
-            //             options.startup(['.', '--no-sandbox']).then(r => {})
-            //         },
-            //         vite: {
-            //             build: {
-            //                 //构建出口
-            //                 sourcemap: true,
-            //                 outDir: 'dist-electron/main',
-            //                 rolldownOptions: {
-            //                     external: ['child_process', 'electron']
-            //                 }
-            //             }
-            //         }
-            //     },
-            //     { //x渲染进程
-            //         entry: 'electron/preload.ts',
-            //         onstart(options){
-            //             // 加载渲染进程配置
-            //             options.reload();
-            //         },
-            //         vite: {
-            //             build: {
-            //                 sourcemap: true,
-            //                 outDir: 'dist-electron/preload',
-            //                 rolldownOptions: {
-            //                     external: ['child_process', 'electron']
-            //                 }
-            //             }
-            //         }
-            //     }
-            // ]),
-            // renderer({
-            //     // 渲染进程融入node
-            //     // nodeIntegration: true,
-            // })
         ],
         resolve: {
             alias: {
