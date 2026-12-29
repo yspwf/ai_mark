@@ -121,16 +121,16 @@
 //   return { valid, invalidFields };
 // }
 
+
 // src/state.ts
 import { Annotation, MessagesAnnotation } from "@langchain/langgraph";
 import { z } from "zod";
 
-export const PROMPT_VERSION = "v15.2.0";   // v15.1.0 → v15.2.0，标识 UnderstandSchema 修复
+export const PROMPT_VERSION = "v15.4.0";
 export const MAX_ASK_COUNT = 3;
-export const UNDERSTAND_TIMEOUT_MS = 20_000;
+export const UNDERSTAND_TIMEOUT_MS = 10_000;
 export const TOOL_TIMEOUT_MS = 8_000;
 
-// ── 意图与字段 ──
 export const REQUIRED_SLOTS: Record<string, string[]> = {
   order_query: ["order_id"],
   logistics: ["order_id"],
@@ -167,15 +167,14 @@ export const INTENT_LABELS: Record<string, string> = {
   unclear: "澄清",
 };
 
-// ── 字段规则 ──
 export const SLOT_RULES: Record<string, { test: (v: string) => boolean; normalize?: (v: string) => string; hint: string }> = {
   order_id: {
-    test: (v) => /^(SO|ORD)-?\d{6,8}$/i.test(v.trim()),
+    test: (v) => /^(SO|ORD)-?\d{6,12}$/i.test(v.trim()),
     normalize: (v) => {
       const s = v.trim().toUpperCase();
       return s.startsWith("SO") ? s.replace(/^SO-?/, "SO-") : s.replace(/^ORD-?/, "ORD-");
     },
-    hint: "订单号格式是 SO- 或 ORD- 加 6-8 位数字，例如 ORD-123456",
+    hint: "订单号格式是 SO- 或 ORD- 加 6-12 位数字，例如 ORD-123456",
   },
   refund_reason: { test: (v) => v.trim().length >= 2, hint: "请简单说一下退款原因（不少于 2 个字）" },
   dispute_description: { test: (v) => v.trim().length >= 5, hint: "请描述一下具体争议情况（不少于 5 个字）" },
@@ -203,25 +202,27 @@ export function validateSlots(raw: Record<string, unknown>): { valid: Record<str
   return { valid, invalidFields };
 }
 
-// ============================================================
-// v15.2.0 修复：除 intent / route_decision 外全部 optional
-// v15.0.0 把 reasoning 等字段改回必填，导致 LLM 漏一个字段就 zod 失败
-// ——v11 曾经修过这个（v11 的 Schema 全 optional），v15 重构时丢了
-// ============================================================
 export const UnderstandSchema = z.object({
-  // 只有这两个是业务核心，必填
   intent: z.enum(["order_query", "refund", "logistics", "complaint", "human_handoff", "product_consult", "unclear"]),
   route_decision: z.enum(["ask", "complete", "reply", "handoff"]),
-
-  // 以下全部 optional —— LLM 漏了就用默认值，不阻塞整个 understand
-  action_mode: z.enum(["inquiry", "request", "cancel", "other"]).optional(),
+  action_mode: z.enum(["inquiry", "request", "cancel", "reject", "other"]).optional(),
   continues_pending: z.boolean().optional(),
+
+  // ═══ v15.4.0 新增：LLM 标注 slots 字段来源，替代代码层正则判断 ═══
+  slots_source: z.enum(["current_turn", "from_history", "mixed", "empty"]).optional().describe(
+    "slots 里的字段从哪来：" +
+    "current_turn=全部来自【本轮用户输入】；" +
+    "from_history=全部从【各意图桶】历史复制（本轮用户没提到）；" +
+    "mixed=部分本轮部分历史；" +
+    "empty=slots 为空"
+  ),
+  // ═══ ═══
+
   slots: z.record(z.string(), z.union([z.string(), z.number(), z.null()])).optional(),
   reasoning: z.string().describe("一句话说明判断依据，20 字以内").optional(),
   reply: z.string().describe("要回复用户的口语化文本；complete 时留空").optional(),
 });
 
-// ── 图状态 ──
 const mergeReducer = <T extends Record<string, any>>(a: T = {} as T, b: Partial<T> = {}) => ({ ...a, ...b });
 
 export const SupportState = Annotation.Root({
